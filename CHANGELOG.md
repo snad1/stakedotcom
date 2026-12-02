@@ -1,5 +1,13 @@
 # Changelog
 
+## CLI v1.24.0 - bets, state and lifecycle stream to the dashboard (2026-12-02)
+
+- New config keys `events_enabled` (off by default) and `events_url` (a `redis://`, `rediss://` or `unix://` URL; `STAKE_EVENTS_URL` fills in a config without one). Both apply live through SIGHUP and are shared by every lane.
+- With events on, each lane publishes to `stake:bets` (the stored bet row: session, game, amount, multiplier target, result value and display, state, profit, tracked balance, plus session profit, bet count, streak and API time), `stake:state` (the state-file snapshot every 2 s) and `stake:lifecycle` (start, session open and close, cycle, pause, resume, reload, error, stop). The proxy and the events URL are masked in every event, log line and `config-show`.
+- The bet path only reserves a slot and appends after the DB write; a down or slow Redis drops events and never slows a bet. `--status` has an Events row and `--events-check` pings Redis once with a 1 s timeout.
+- The state file now carries an `events` block (enabled, running, sent, dropped, connected, last error).
+- `requirements.txt` takes `casino-shared[events]`, which adds the `redis` package.
+
 ## CLI v1.23.0 / stakectl v2.9 - lanes win Cloudflare back by themselves (2026-12-02)
 
 - A bet that gets a Cloudflare 403 re-runs the start-up connection check (direct, then the locked solver chain) and retries the bet with no backoff; the log says `cloudflare re-auth ok`. A lane tries this at most once every 5 minutes, otherwise it backs off as before. Lanes on one IP still share one solve through the existing lock and cookie cache.

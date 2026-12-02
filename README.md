@@ -157,6 +157,18 @@ Pure ANSI rendering — pinned rows + adaptive recent bets. Fits any terminal.
  W WIN | Result: 2.31x | P/L: +0.00009800      [P]ause [R]esume [Q]uit [H]istory
 ```
 
+### Web dashboard events
+
+The bot can stream its bets, live state and lifecycle to Redis for the casino web dashboard, on the streams `stake:bets`, `stake:state` and `stake:lifecycle` (one entry per bet, a state snapshot every 2 s, and start, stop, pause, resume, reload, cycle, session open and close). Off by default:
+
+```bash
+stakectl config-set events_url=redis://publisher:<password>@<host>:6379/0   # or STAKE_EVENTS_URL
+stakectl config-set events_enabled=on
+python3 stake.py --events-check        # pings Redis with a 1 s timeout; never prints the password
+```
+
+Both keys apply on a running bot without a restart and are the same for every lane. The bet path only appends to an in-memory queue after the DB write; a slow or down Redis drops events and never slows betting. `--status` shows an Events row (sent, dropped, connected). Stake's bet reply carries no balance, so `balance_after` in each bet event is the bot's tracked balance. The payload is described by `casino-dashboard/contracts/schemas/stake-events-v1.json`.
+
 ---
 
 ## Strategies
