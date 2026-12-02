@@ -1,5 +1,14 @@
 # Changelog
 
+## CLI v1.23.0 / stakectl v2.9 - lanes win Cloudflare back by themselves (2026-12-02)
+
+- A bet that gets a Cloudflare 403 re-runs the start-up connection check (direct, then the locked solver chain) and retries the bet with no backoff; the log says `cloudflare re-auth ok`. A lane tries this at most once every 5 minutes, otherwise it backs off as before. Lanes on one IP still share one solve through the existing lock and cookie cache.
+- A 403 from Kasada (`kpsdk` in the page) reads `Blocked by Kasada: change the IP or proxy`, and the Worker's key refusal reads `The Worker refused the proxy key (STAKE_PROXY_KEY)`; neither runs a solver.
+- A 429 waits the seconds its `Retry-After` names (at most 60) instead of the doubling backoff.
+- A curl_cffi timeout is reported as `Request timeout -- retrying...` instead of an unexpected error.
+- A login Stake refuses at start (HTTP 401, or `AuthCheck` answered without a user) prints `Stake refused the login for <key>` with the rotate command and exits 78. The unit template carries `RestartPreventExitStatus=78` and `stakectl update` adds it to installed units, so systemd no longer restarts the lane every 10 s.
+- Worker: forwards only `/_api/graphql`, `/_api/casino/limbo/bet` and `/_api/casino/dice/roll` (else 404), refuses a wrong key with `proxy key refused`, no longer forwards `X-Proxy-Key` upstream, and its deploy steps include the `PROXY_KEY` secret. The unused `/bet/` route is gone. Redeploy it to pick this up.
+
 ## TG v1.15.0 - CLI lanes from Telegram (2026-11-26)
 
 - `/lanes` lists every CLI lane with its state, key (label and last 4), session and profit, with one-lane buttons: pause, resume, restart now or at session end, stop, start, remove now or at session end, plus **Key** and **Proxy** on lanes 2+. `/laneadd NAME [from K]` and `/lanerename K NAME` ask first; `/sessions [lane]` pages recent sessions and opens one.

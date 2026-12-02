@@ -15,7 +15,7 @@ High-speed multi-game auto-betting engine for Stake.com (Limbo + Dice) with a li
 | **Editable multipliers** | Customize loss/win multipliers per strategy (no more hardcoded 2x) |
 | **Rule editor** | Edit any part of existing rules, delete, add, clear, or rebuild from scratch |
 | **Named presets** | Save & load strategy configs by name with `--preset` |
-| **Cloudflare bypass** | 3-pass chain: Direct → Cached CF cookies → FlareSolverr headless Chrome solve |
+| **Cloudflare bypass** | 6-pass chain: Direct, cached CF cookies, TLS profile rotation, FlareSolverr, Playwright, nodriver; re-run on a 403 mid-session |
 | **CF cookie caching** | Persists solved cookies to `~/.stake_cf_cookies.json` with 30-min TTL |
 | **Multi-domain fallback** | Tries stake.bet first (lighter CF), falls back to stake.com |
 | **Balance API** | Fetches real balances via GraphQL `UserBalances` query |
@@ -79,11 +79,22 @@ stakectl monitor
 
 ## Cloudflare Bypass (server)
 
-Stake.com uses Cloudflare which blocks datacenter IPs. The bot uses a 3-pass connection strategy:
+Stake.com uses Cloudflare which blocks datacenter IPs. The bot uses a 6-pass connection strategy:
 
-1. **Direct** — Try connecting without any CF cookies (works on residential IPs)
-2. **Cached cookies** — Load previously solved CF cookies from `~/.stake_cf_cookies.json` (30-min TTL)
-3. **FlareSolverr** — Solve fresh Cloudflare challenge via headless Chrome, extract cookies + user-agent, cache to disk
+1. **Direct**: try without any CF cookies (works on residential IPs)
+2. **Cached cookies**: load solved CF cookies from `~/.stake_cf_cookies.json` (one file per proxy, 30-min TTL)
+3. **TLS profiles**: rotate the curl_cffi fingerprint (chrome120, chrome116, chrome110, firefox, edge)
+4. **FlareSolverr**: solve a fresh challenge via headless Chrome, extract cookies + user-agent, cache to disk
+5. **Playwright** (patchright when installed): Turnstile and managed challenges
+6. **nodriver**: patched Chrome over CDP (skipped when the lane's proxy needs a password)
+
+Passes 2 to 6 run under a cross-lane lock, so lanes on one IP share one solve and the others reuse its cookies.
+
+**During a session** a bet that gets a Cloudflare 403 runs the same check again and retries the bet at once; a lane tries this at most once every 5 minutes and otherwise backs off. A 403 from Kasada (`Blocked by Kasada: change the IP or proxy`) or from the Worker (`The Worker refused the proxy key (STAKE_PROXY_KEY)`) runs no solver, because none can fix it. A 429 waits what its `Retry-After` asks (at most 60 s).
+
+**Refused login**: when Stake refuses the lane's token at start, the lane prints `Stake refused the login for <key>` and exits 78; the units list 78 in `RestartPreventExitStatus`, so systemd leaves the lane down until you rotate the key (`stakectl key rotate <key> --kind account`) and start it. `stakectl update` adds the line to installed units.
+
+**Worker proxy** (`cloudflare-worker/proxy.js`): set the Worker secret `PROXY_KEY` and the same value as `STAKE_PROXY_KEY` on the bot's host. The Worker forwards only `/_api/graphql`, `/_api/casino/limbo/bet` and `/_api/casino/dice/roll`; anything else gets 404. Its tests run with `node --test cloudflare-worker/proxy.test.mjs`.
 
 The solved cookies are paired with `curl_cffi` (Chrome TLS fingerprint) and the matching user-agent from FlareSolverr to avoid TLS fingerprint mismatches.
 
@@ -459,7 +470,7 @@ stake/
 - **Cross-thread SQLite safety**: Session creation uses a temporary DB connection (main thread), betting loop uses a lazy persistent connection (betting thread)
 - **Batched DB writes**: Bets queued in memory, flushed every 50 via `executemany()` — session stats saved on each flush
 - **Periodic save without ended_at**: `_db_save_session(final=False)` updates stats without marking session as ended
-- **Cloudflare bypass chain**: curl_cffi (Chrome TLS) → cached CF cookies → FlareSolverr headless solve
+- **Cloudflare bypass chain**: curl_cffi (Chrome TLS), cached CF cookies, TLS rotation, FlareSolverr, Playwright, nodriver
 - **None-safety**: All config reads use `or` pattern to handle `None` values from presets
 - **Full timestamps**: ISO format with microsecond precision everywhere
 

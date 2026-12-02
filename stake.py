@@ -545,7 +545,7 @@ PRESET_PATH  = os.path.expanduser("~/.stake_presets.json")
 DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_autobot.drain"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.22.0"
+VERSION      = "1.23.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -1619,6 +1619,9 @@ class BotState:
         self.max_backoff     = 30.0
         self.consecutive_errors = 0
         self._insufficient_balance = False
+        self._cf_blocked = False
+        self._cf_retry_at = 0.0
+        self._retry_after = 0
 
         # -- performance --
         self.bets_per_minute = 0.0
@@ -2238,12 +2241,56 @@ def api_get_balances() -> list:
         logger.debug("Balance fetch failed: %s", e)
     return []
 
+LOGIN_REFUSED = "login refused"
+_TIMEOUTS = (requests.exceptions.Timeout,) + (
+    (cffi_requests.exceptions.Timeout,) if _HAS_CFFI else ())
+RETRY_AFTER_MAX = 60
+WORKER_KEY_REFUSED = "proxy key refused"
+BLOCK_MESSAGES = {
+    "kasada": "Blocked by Kasada: change the IP or proxy",
+    "worker_key": "The Worker refused the proxy key (STAKE_PROXY_KEY)",
+}
+
+
+class StakeHTTPError(ConnectionError):
+    """A non-200 reply. `reason` names who blocked a 403 (see _block_reason); `retry_after`
+    is the seconds a 429 asked for, 0 when it named none."""
+
+    def __init__(self, message: str, status: int, reason: str = "", retry_after: int = 0):
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+        self.retry_after = retry_after
+
+
+def _block_reason(status: int, body: str) -> str:
+    """Who refused a 403: `kasada` and `worker_key` can't be solved by the CF chain,
+    any other 403 is treated as a Cloudflare challenge."""
+    if status != 403:
+        return ""
+    text = (body or "").lower()
+    if "kpsdk" in text:
+        return "kasada"
+    if text.strip() == WORKER_KEY_REFUSED:
+        return "worker_key"
+    return "cloudflare"
+
+
+def _retry_after(headers) -> int:
+    try:
+        return max(0, min(int(float(headers.get("Retry-After") or 0)), RETRY_AFTER_MAX))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _api_post(url: str, payload: dict, base: str = None) -> Optional[dict]:
     """Make a POST request via curl_cffi (with CF cookies if solved)."""
     r = _http.post(url, headers=_headers(base=base), json=payload, timeout=15)
     if r.status_code != 200:
         body = r.text[:300] if r.text else "(empty)"
-        raise ConnectionError(f"HTTP {r.status_code} from {url}: {body}")
+        raise StakeHTTPError(f"HTTP {r.status_code} from {url}: {body}", r.status_code,
+                             _block_reason(r.status_code, r.text or ""),
+                             _retry_after(r.headers) if r.status_code == 429 else 0)
     return r.json()
 
 def _cf_reauth(try_all_bases, err):
@@ -2324,7 +2371,10 @@ def api_test_connection() -> bool:
         return (data and isinstance(data.get("data"), dict)
                 and data["data"].get("user") is not None)
 
+    blocked = ""
+
     def _try_all_bases():
+        nonlocal blocked
         last_err = None
         for base in API_BASES:
             gql_url = base.split("/_api/casino")[0] + "/_api/graphql"
@@ -2332,9 +2382,14 @@ def api_test_connection() -> bool:
                 data = _api_post(gql_url, payload, base=base)
                 if _check(data):
                     return base, None
-                last_err = f"Auth check: unexpected response from {gql_url}"
+                if isinstance(data, dict) and (data.get("errors") or isinstance(data.get("data"), dict)):
+                    last_err = f"Auth check: {LOGIN_REFUSED} by {gql_url}"
+                else:
+                    last_err = f"Auth check: unexpected response from {gql_url}"
             except Exception as e:
                 last_err = str(e)
+                if getattr(e, "reason", "") in BLOCK_MESSAGES:
+                    blocked = e.reason
         return None, last_err
 
     # Pass 1: direct
@@ -2346,6 +2401,8 @@ def api_test_connection() -> bool:
     # Passes 2-6 re-authenticate with Cloudflare. v1.13.0: parallel lanes share
     # the cookie cache, so they run one lane at a time; a lane that waited for
     # the lock re-reads the cache in pass 2 and reuses the first lane's cookies.
+    if blocked:
+        raise ConnectionError(BLOCK_MESSAGES[blocked])
     if "403" in str(err):
         with _cf_reauth_lock():
             base, err = _cf_reauth(_try_all_bases, err)
@@ -2372,6 +2429,28 @@ def api_test_connection() -> bool:
             "  See README for details on each."
         )
     raise Exception(err or "All API domains failed")
+
+CF_RECOVER_COOLDOWN = 300.0
+
+
+def _cf_recover() -> bool:
+    """Win Cloudflare back after a bet got a 403: the start-up connection check, whose
+    solver chain runs under the cross-lane lock, so lanes on one IP share one solve.
+    At most one try per CF_RECOVER_COOLDOWN seconds: a bet path that stays blocked while
+    the auth check passes must back off, not loop on re-auth."""
+    if time.monotonic() < state._cf_retry_at:
+        return False
+    state._cf_retry_at = time.monotonic() + CF_RECOVER_COOLDOWN
+    try:
+        api_test_connection()
+    except Exception as e:
+        logger.warning("cloudflare re-auth failed: %s", str(e).splitlines()[0][:200])
+        with state.lock:
+            state.last_error = "Cloudflare re-auth failed -- backing off"
+        return False
+    logger.info("cloudflare re-auth ok")
+    return True
+
 
 def api_place_bet(amount: float) -> Optional[dict]:
     """Place a bet on the current game via REST. Returns parsed result dict or None."""
@@ -2426,10 +2505,21 @@ def api_place_bet(amount: float) -> Optional[dict]:
         return result
     except ConnectionError as e:
         err = str(e)
-        if "429" in err:
+        reason = getattr(e, "reason", "")
+        if reason in BLOCK_MESSAGES:
+            logger.error("%s: %s", BLOCK_MESSAGES[reason], err)
+            with state.lock:
+                state.last_error = BLOCK_MESSAGES[reason]
+        elif reason == "cloudflare":
+            logger.warning("Cloudflare 403 on a bet")
+            with state.lock:
+                state.last_error = "Cloudflare 403 -- re-authenticating..."
+                state._cf_blocked = True
+        elif "429" in err:
             logger.warning("RATE LIMIT 429")
             with state.lock:
                 state.last_error = "Rate limit 429 -- backing off..."
+                state._retry_after = getattr(e, "retry_after", 0)
         elif "insufficient" in err.lower():
             logger.warning("INSUFFICIENT BALANCE")
             with state.lock:
@@ -2439,7 +2529,7 @@ def api_place_bet(amount: float) -> Optional[dict]:
             logger.error("API error: %s", err)
             with state.lock:
                 state.last_error = err[:120]
-    except requests.exceptions.Timeout:
+    except _TIMEOUTS:
         logger.warning("REQUEST TIMEOUT on bet #%d", state.total_bets + 1)
         with state.lock:
             state.last_error = "Request timeout -- retrying..."
@@ -2909,13 +2999,18 @@ def betting_loop():
                 state.status = "STOPPED: Insufficient balance"
                 _db_save_session()
                 break
+            if state._cf_blocked:
+                state._cf_blocked = False
+                if _cf_recover():
+                    continue
             with state.lock:
                 state.consecutive_errors += 1
                 state.backoff_delay = min(
                     state.backoff_delay * 2,
                     state.max_backoff,
                 )
-            time.sleep(state.backoff_delay)
+                pause, state._retry_after = state._retry_after or state.backoff_delay, 0
+            time.sleep(pause)
             continue
 
         amount_used    = result["amount"]
@@ -7424,6 +7519,11 @@ def cmd_diagnose():
 # ===========================================================
 #  MAIN
 # ===========================================================
+# Exit code for a login Stake refuses: the units list it in RestartPreventExitStatus, so
+# systemd leaves the lane down instead of retrying every 10 s.
+EXIT_LOGIN_REFUSED = 78
+
+
 def _load_and_connect(proxy: str = None):
     if not load_config():          # also rebuilds the HTTP client with the saved proxy
         console.print("[red]No saved config found. Run without --resume first.[/]")
@@ -7456,9 +7556,21 @@ def _load_and_connect(proxy: str = None):
         if state.start_balance > 0:
             console.print(f"  [dim]Balance:[/] {state.start_balance:.8f} {state.currency.upper()}")
     except Exception as e:
-        detail = f": {e}" if APP_ENV != "production" else ""
-        console.print(f"[red]Connection failed{detail}. Check your settings and try again.[/]")
-        sys.exit(1)
+        _connect_failed(e)
+
+
+def _connect_failed(error: Exception) -> None:
+    """Report a failed start-up connection and exit: 78 when Stake refuses the login, else 1.
+    A 403 is Cloudflare on Stake, not a refused login, so it exits 1 and systemd retries."""
+    if "HTTP 401" in str(error) or LOGIN_REFUSED in str(error):
+        ref = escape(state.key_ref)
+        console.print(f"[red]Stake refused the login for {ref}. Rotate it (stakectl key rotate "
+                      f"{ref} --kind account) and start the lane again.[/]")
+        sys.exit(EXIT_LOGIN_REFUSED)
+    detail = f": {error}" if APP_ENV != "production" else ""
+    console.print(f"[red]Connection failed{detail}. Check your settings and try again.[/]")
+    sys.exit(1)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Stake AutoBot v" + VERSION + " -- Multi-Game")

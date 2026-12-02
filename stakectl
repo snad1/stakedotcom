@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stake AutoBot: Management Command v2.8
+# Stake AutoBot: Management Command v2.9
 # Wrapped in { } so bash reads entire script before executing -
 # prevents corruption when cmd_update replaces this file mid-run.
 {
@@ -22,7 +22,7 @@ DB="$HOME/.stake_autobot.db"
 SCRIPT_NAME="stakectl"
 # Grep-parsed by update / refresh / doctor to spot an installed copy older
 # than the repo copy: keep the format `STAKECTL_VERSION=X.Y`.
-STAKECTL_VERSION=2.8
+STAKECTL_VERSION=2.9
 
 usage() {
     echo ""
@@ -160,6 +160,8 @@ WorkingDirectory=${INSTALL_DIR}
 ExecStart=${INSTALL_DIR}/venv/bin/python3 ${INSTALL_DIR}/stake.py --resume --daemon --lane %i
 Restart=on-failure
 RestartSec=10
+# A refused login (stake.py exit 78) stays down until started again.
+RestartPreventExitStatus=78
 StandardOutput=journal
 StandardError=journal
 
@@ -1156,6 +1158,15 @@ cmd_update() {
             sed -i.bak 's/^Restart=always$/Restart=on-failure/' "$_unit_path" \
                 && rm -f "$_unit_path.bak" \
                 && echo "Migrated $_unit: Restart=always -> Restart=on-failure" \
+                && _sd_reload=1
+        fi
+        # A refused login (stake.py exit 78) stays down instead of retrying every 10 s.
+        if { [ "$_unit" = "${SERVICE}.service" ] || [ "$_unit" = "${LANE_SERVICE}@.service" ]; } \
+                && ! grep -q '^RestartPreventExitStatus=' "$_unit_path"; then
+            awk '{ print } /^RestartSec=/ { print "RestartPreventExitStatus=78" }' "$_unit_path" \
+                    > "$_unit_path.tmp" \
+                && mv "$_unit_path.tmp" "$_unit_path" \
+                && echo "Added RestartPreventExitStatus=78 to $_unit" \
                 && _sd_reload=1
         fi
         if [ "$_unit" = "${SERVICE}.service" ] && ! grep -q '^Nice=' "$_unit_path"; then
