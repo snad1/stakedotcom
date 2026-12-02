@@ -1,4 +1,4 @@
-"""E0-S2 — fake casino drives the real CLI and TG bet loops.
+"""The fake casino drives the real CLI and TG bet loops.
 
 Run: APP_ENV=testing .venv-test/bin/python -m pytest stakedotcom/tests -q
 """
@@ -138,8 +138,8 @@ def test_tg_recovers_from_429_and_timeout(game, fake_casino, tg_engine_factory, 
 
 # ── Cloudflare 403 then OK ────────────────────────────────
 @pytest.mark.parametrize("game", GAMES)
-def test_cli_cf_403_then_ok(game, fake_casino, cli_state, run_cli, sleeps):
-    # CLI has no mid-session reauth: a 403 is a plain error, backed off, then the next bet goes.
+def test_cli_cf_403_reauths_and_retries(game, fake_casino, cli_state, run_cli, sleeps):
+    # A Cloudflare 403 mid-session re-runs the connection check, then the bet goes again at once.
     fake_casino.queue("cf_403", *SIX_FOUR)
     cli_state(game)
     s = run_cli()
@@ -147,8 +147,8 @@ def test_cli_cf_403_then_ok(game, fake_casino, cli_state, run_cli, sleeps):
     assert not fake_casino.exhausted
     assert (s.total_bets, s.wins, s.losses) == (10, 6, 4)
     assert fake_casino.bet_posts == 11
-    assert fake_casino.gql_calls("AuthCheck") == 0
-    assert sleeps.count(2.0) == 1
+    assert fake_casino.gql_calls("AuthCheck") == 1
+    assert 2.0 not in sleeps
     assert s.current_balance == pytest.approx(fake_casino.balance)
 
 
