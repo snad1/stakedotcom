@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stake-cli-config-show-v1.json",
+  "title": "stake.py --config-show --json",
+  "description": "The saved config without its secrets: the Stake login is named by its vault id and label only, and the access token, lockdown token and cookie never appear, not even masked; the proxy and events URL have no user or password.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ok"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ],
+  "$defs": {
+    "ok": {
+      "type": "object",
+      "required": [
+        "v",
+        "account",
+        "config",
+        "live_base_bet",
+        "run_bumps",
+        "lanes",
+        "lane_split",
+        "lane_overrides",
+        "config_file",
+        "pending",
+        "rollout"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "account": {
+          "type": "object",
+          "required": [
+            "key_ref",
+            "label",
+            "set"
+          ],
+          "properties": {
+            "key_ref": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "set": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "config": {
+          "type": "object",
+          "required": [
+            "proxy",
+            "events_url"
+          ],
+          "properties": {
+            "proxy": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[^@]*$",
+              "description": "scheme://host[:port] only; userinfo is never printed"
+            },
+            "events_url": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[^@]*$",
+              "description": "scheme://host[:port] only; userinfo is never printed"
+            }
+          },
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null",
+              "array"
+            ]
+          }
+        },
+        "live_base_bet": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "run_bumps": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lanes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lane_split": {
+          "enum": [
+            "none",
+            "budget",
+            "bet",
+            "both"
+          ]
+        },
+        "lane_overrides": {
+          "type": "object",
+          "patternProperties": {
+            "^[0-9]+$": {
+              "type": "object",
+              "properties": {
+                "proxy": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[^@]*$",
+                  "description": "scheme://host[:port] only; userinfo is never printed"
+                },
+                "events_url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[^@]*$",
+                  "description": "scheme://host[:port] only; userinfo is never printed"
+                }
+              },
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean",
+                  "null",
+                  "array"
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "config_file": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "path",
+                "mode",
+                "size"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pending": {
+          "type": "object",
+          "description": "Saved changes a running lane picks up only when it restarts",
+          "patternProperties": {
+            "^[0-9]+$": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "running",
+                  "saved"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  },
+                  "running": {},
+                  "saved": {}
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "rollout": {
+          "type": "object",
+          "description": "Which code each running lane runs during an update",
+          "patternProperties": {
+            "^[0-9]+$": {
+              "enum": [
+                "new",
+                "waiting for session end",
+                "old"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "v",
+        "error"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "error": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "enum": [
+                "no_config"
+              ]
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

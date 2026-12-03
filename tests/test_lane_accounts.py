@@ -73,12 +73,8 @@ def _items(**lanes) -> dict:
 
 
 def _set(pairs) -> int:
-    """stake's config-set exits on a refusal and returns on success: give one exit code."""
-    try:
-        go.cmd_config_set(pairs)
-    except SystemExit as e:
-        return e.code
-    return 0
+    """config-set's exit code (0 = saved)."""
+    return go.cmd_config_set(pairs)
 
 
 def _stdin(monkeypatch, *lines):

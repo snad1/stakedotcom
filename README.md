@@ -279,6 +279,10 @@ python3 stake.py --session-bets N  # Full stats + streak distribution for sessio
 python3 stake.py --version              # Print the version
 python3 stake.py --analytics            # Aggregates: by game, strategy, lane, top 5 best / worst (--since / --until / --lane K)
 python3 stake.py --config-show          # Print the saved config (secrets masked)
+python3 stake.py --config-show --json   # The same as one JSON document; the login only by vault id and label
+python3 stake.py --status --json        # This lane's state file, with block_reason and cf_expires_at
+python3 stake.py --config-schema        # Every key --config-set accepts, as JSON
+python3 stake.py --dry-run --json --config-set maxloss=5   # Validate and show the change, save nothing
 python3 stake.py --config-set maxloss=5 delay=0  # Edit saved config; a running daemon reloads live keys (SIGHUP)
 python3 stake.py --config-set piscope=run pi=0.0001 pt=0.001  # Run-wide profit increment (piscope=session keeps it per session)
 python3 stake.py --benchmark 20         # Time N read-only probe requests (no bets)
