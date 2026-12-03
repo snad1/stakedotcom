@@ -19,17 +19,18 @@ from shared.core.session_rules import (
     restart_delay_for, should_restart, streak_delay_for,
     streak_reset_stop_reason, streak_reset_triggered, streakbet_loss_factor,
 )
-from shared.core.stats import fmt_duration, sessions_time_span, stats_date_window
+from shared.core.stats import (fmt_duration, normalize_window_bound, sessions_time_span,
+                                stats_date_window)
 from shared.core.database import ensure_sessions_lane, cleanup_old_bets, cleanup_live_bets
 from shared.core.diagnostics import percentile, benchmark_verdict
 from shared.core.net import validate_proxy, mask_proxy
 from shared.core.validation import finite_float
-from shared.core.events import EventPublisher, validate_events_url
+from shared.core.events import EVENTS_URL_SCHEMES, EventPublisher, validate_events_url
 # The lane registry, its writers and the account vault came with casino-shared 0.12.0; an
 # older install lacks them, so say how to fix it instead of a traceback.
 try:
     from shared.core.lanes import (
-        LANES_MAX, LANE_SPLIT_HELP, LANE_UNSET_VALUES,
+        LANES_MAX, LANE_SPLIT_HELP, LANE_SPLIT_MODES, LANE_UNSET_VALUES,
         lane_path, lanes_count, lane_split, lane_config,
         lane_overrides, split_budget_on, split_base_bet,
         check_lane_keys, lane_share, lane_equity, lane_budget_exceeded, recommend_lanes,
@@ -115,6 +116,7 @@ CF_CACHE_PATH = os.path.expanduser("~/.stake_cf_cookies.json")
 CF_CACHE_TTL  = 1800  # 30 minutes -- cf_clearance typically lasts ~30min
 _cf_cookie_str = ""   # Cloudflare cookies from FlareSolverr
 _cf_user_agent = ""   # User-Agent that solved the challenge
+_cf_cookie_at = 0.0   # when the cookies in use were solved (0 = none)
 
 def _cf_cache_path() -> str:
     """The cookie cache of the IP this lane reaches Stake from: cf_clearance is bound to the IP,
@@ -138,7 +140,7 @@ def _cf_proxy():
 
 def _cf_cache_load() -> bool:
     """Load cached CF cookies if still valid."""
-    global _cf_cookie_str, _cf_user_agent
+    global _cf_cookie_str, _cf_user_agent, _cf_cookie_at
     path = _cf_cache_path()
     try:
         if not os.path.exists(path):
@@ -150,14 +152,16 @@ def _cf_cache_load() -> bool:
             return False
         _cf_cookie_str = cache.get("cookie_str", "")
         _cf_user_agent = cache.get("user_agent", "")
+        _cf_cookie_at = float(cache.get("timestamp", 0)) if _cf_cookie_str else 0.0
         return bool(_cf_cookie_str)
     except Exception:
         return False
 
 def _cf_switch_ip() -> None:
     """The lane now reaches Stake from another IP: drop the old IP's CF cookies, take the new one's."""
-    global _cf_cookie_str, _cf_user_agent
+    global _cf_cookie_str, _cf_user_agent, _cf_cookie_at
     _cf_cookie_str = _cf_user_agent = ""
+    _cf_cookie_at = 0.0
     _cf_cache_load()
 
 
@@ -167,6 +171,8 @@ def _cf_cache_save():
     v1.13.0: written atomically (tmp + os.replace) because parallel lanes
     read this file while another lane may be writing it.
     """
+    global _cf_cookie_at
+    _cf_cookie_at = time.time() if _cf_cookie_str else 0.0
     path = _cf_cache_path()
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
@@ -175,7 +181,7 @@ def _cf_cache_save():
             json.dump({
                 "cookie_str": _cf_cookie_str,
                 "user_agent": _cf_user_agent,
-                "timestamp": time.time(),
+                "timestamp": _cf_cookie_at,
             }, f)
         os.replace(tmp, path)
     except Exception:
@@ -183,6 +189,13 @@ def _cf_cache_save():
             os.unlink(tmp)
         except OSError:
             pass
+
+def _cf_expires_at() -> Optional[str]:
+    """When the Cloudflare cookies this lane uses stop being reused (ISO time), or None."""
+    if not (_cf_cookie_str and _cf_cookie_at):
+        return None
+    return datetime.fromtimestamp(_cf_cookie_at + CF_CACHE_TTL).isoformat(timespec="seconds")
+
 
 CF_LOCK_TIMEOUT = 180.0
 
@@ -546,7 +559,7 @@ PRESET_PATH  = os.path.expanduser("~/.stake_presets.json")
 DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_autobot.drain"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.24.0"
+VERSION      = "1.25.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -1705,6 +1718,7 @@ class BotState:
         # -- status messages --
         self.status     = "Initializing..."
         self.last_error = ""
+        self.block = ("", "")   # (reason, the last_error text it was set with)
 
         # -- profit-based base bet increment --
         self.profit_increment    : Optional[float] = None
@@ -2015,6 +2029,58 @@ _TWEAK_PARAMS = {
 }
 _TWEAK_OFF_VALUES = (None, "", "off", "none", "0", "disable", "false", "no", "n")
 
+# Value rules for every key config-set accepts, read by _apply_mutation for its clamps and
+# published by --config-schema. A rule states only what _apply_mutation enforces; "clamps"
+# means out-of-range input is clamped, not refused.
+_URL_SCHEMES_PROXY = ("http", "https", "socks5")
+_CONFIG_VALUE_RULES = {
+    "bet_delay":              {"type": "number"},
+    "basebet_pct":            {"type": "number", "off_allowed": True},
+    "streak_delay_loss":      {"type": "string", "format": "N:X", "off_allowed": True},
+    "streak_delay_win":       {"type": "string", "format": "N:X", "off_allowed": True},
+    "streak_delay_bets":      {"type": "string", "format": "N:X", "off_allowed": True},
+    "streakbet_loss":         {"type": "string", "format": "N:X", "off_allowed": True},
+    "max_profit":             {"type": "number", "off_allowed": True},
+    "max_loss":               {"type": "number", "off_allowed": True},
+    "max_bets":               {"type": "integer", "off_allowed": True},
+    "max_wins":               {"type": "integer", "off_allowed": True},
+    "stop_on_balance":        {"type": "number", "off_allowed": True},
+    "milestone_bets":         {"type": "integer", "off_allowed": True},
+    "milestone_wins":         {"type": "integer", "off_allowed": True},
+    "milestone_losses":       {"type": "integer", "off_allowed": True},
+    "milestone_profit":       {"type": "number", "off_allowed": True},
+    "profit_increment":       {"type": "number", "off_allowed": True},
+    "profit_threshold":       {"type": "number", "off_allowed": True},
+    "profit_increment_scope": {"type": "string", "choices": tuple(PROFIT_INCREMENT_SCOPES)},
+    "recurring":              {"type": "boolean"},
+    "recurring_delay":        {"type": "number", "min": 0.0, "max": float(RECURRING_DELAY_MAX),
+                               "clamps": True, "off_allowed": True},
+    "streak_reset_losses":    {"type": "integer", "min": 1, "off_allowed": True},
+    "streak_reset_delay":     {"type": "number", "min": 0.0, "max": float(RECURRING_DELAY_MAX),
+                               "clamps": True, "off_allowed": True},
+    "base_bet":               {"type": "number", "min": 0.0},
+    "multiplier_target":      {"type": "number", "min": 1.01},
+    "loss_mult":              {"type": "number"},
+    "win_mult":               {"type": "number"},
+    "proxy":                  {"type": "string", "format": "url", "schemes": _URL_SCHEMES_PROXY,
+                               "off_allowed": True},
+    "purge_days":             {"type": "integer", "min": 1, "max": 30, "clamps": True,
+                               "off_allowed": True},
+    "db_write_mode":          {"type": "string", "choices": ("async", "sync")},
+    "events_enabled":         {"type": "boolean"},
+    "events_url":             {"type": "string", "format": "url", "schemes": EVENTS_URL_SCHEMES,
+                               "off_allowed": True},
+    "currency":               {"type": "string", "choices": tuple(CURRENCIES)},
+    "key_ref":                {"type": "string", "format": "vault_id"},
+    "proxy_ref":              {"type": "string", "format": "vault_id", "off_allowed": True},
+}
+
+
+def _rule_bounds(key: str) -> tuple:
+    """(min, max) of a clamped config key, as _apply_mutation clamps it."""
+    rule = _CONFIG_VALUE_RULES[key]
+    return rule["min"], rule["max"]
+
 
 def _dice_target_for(multiplier: float, condition: str) -> float:
     """Dice target for a multiplier -- same formula as the wizard's step_bet_config."""
@@ -2133,7 +2199,7 @@ def _apply_mutation(changes: dict) -> list:
                     raw = float(v)
                 except (TypeError, ValueError):
                     raise ValueError(f"{attr} must be a number 0-{RECURRING_DELAY_MAX:g}, got {v!r}")
-                setattr(state, attr, _clamped(attr, raw, 0.0, float(RECURRING_DELAY_MAX)))
+                setattr(state, attr, _clamped(attr, raw, *_rule_bounds(attr)))
             val = getattr(state, attr)
             msgs.append(f"{label}: {val:.0f}s" if val > 0 else f"{label}: off")
 
@@ -2188,7 +2254,8 @@ def _apply_mutation(changes: dict) -> list:
             state.purge_days = 3
         else:
             try:
-                state.purge_days = int(_clamped("purge_days", float(v), 1.0, 30.0))
+                lo, hi = _rule_bounds("purge_days")
+                state.purge_days = int(_clamped("purge_days", float(v), float(lo), float(hi)))
             except (TypeError, ValueError):
                 raise ValueError(f"purge_days must be an integer 1-30, got {v!r}")
         msgs.append(f"Purge days: {state.purge_days}")
@@ -2307,6 +2374,19 @@ _TIMEOUTS = (requests.exceptions.Timeout,) + (
     (cffi_requests.exceptions.Timeout,) if _HAS_CFFI else ())
 RETRY_AFTER_MAX = 60
 WORKER_KEY_REFUSED = "proxy key refused"
+def _set_block(reason: str, message: str) -> None:
+    """Show a block as the lane's last error and remember who blocked it. The reason counts
+    only while that message is still the last error, so a good bet or another error clears it
+    without any extra work on the bet path. Caller holds state.lock."""
+    state.last_error = message
+    state.block = (reason, message)
+
+
+def _block_reason_now() -> Optional[str]:
+    reason, message = state.block
+    return reason if reason and state.last_error == message else None
+
+
 BLOCK_MESSAGES = {
     "kasada": "Blocked by Kasada: change the IP or proxy",
     "worker_key": "The Worker refused the proxy key (STAKE_PROXY_KEY)",
@@ -2507,7 +2587,7 @@ def _cf_recover() -> bool:
     except Exception as e:
         logger.warning("cloudflare re-auth failed: %s", str(e).splitlines()[0][:200])
         with state.lock:
-            state.last_error = "Cloudflare re-auth failed -- backing off"
+            _set_block("cloudflare", "Cloudflare re-auth failed -- backing off")
         return False
     logger.info("cloudflare re-auth ok")
     return True
@@ -2570,11 +2650,11 @@ def api_place_bet(amount: float) -> Optional[dict]:
         if reason in BLOCK_MESSAGES:
             logger.error("%s: %s", BLOCK_MESSAGES[reason], err)
             with state.lock:
-                state.last_error = BLOCK_MESSAGES[reason]
+                _set_block(reason, BLOCK_MESSAGES[reason])
         elif reason == "cloudflare":
             logger.warning("Cloudflare 403 on a bet")
             with state.lock:
-                state.last_error = "Cloudflare 403 -- re-authenticating..."
+                _set_block(reason, "Cloudflare 403 -- re-authenticating...")
                 state._cf_blocked = True
         elif "429" in err:
             logger.warning("RATE LIMIT 429")
@@ -3591,6 +3671,8 @@ def _state_snapshot() -> dict:
             **_uptime_fields(),
             "status": state.status,
             "last_error": state.last_error,
+            "block_reason": _block_reason_now(),
+            "cf_expires_at": _cf_expires_at(),
             "events": dict({"enabled": state.events_enabled, "running": pub is not None},
                            **(pub.stats() if pub is not None else {})),
             "updated_at": datetime.now().isoformat(),
@@ -5449,21 +5531,41 @@ def cmd_export(path: str, session_id: Optional[int] = None) -> int:
 # ===========================================================
 
 # ── cmd_last_bets ─────────────────────────────────────────
-def cmd_last_bets(n: int):
-    """Show last N bets from database."""
-    init_db()
+# Stake's bet rows add the game and the casino's own result text (limbo's "2.00x") to WolfBet's.
+_LAST_BETS_COLS = ("id", "session_id", "timestamp", "game", "amount", "result_value",
+                   "result_display", "state", "profit", "balance_after")
+
+
+def _last_bets_data(n: int) -> dict:
+    """The newest N bets across all sessions, newest first."""
     if not os.path.exists(DB_PATH):
-        console.print("[yellow]No database found.[/]")
-        return
+        raise _CliError("no_database", "No database found.")
+    init_db()
     conn = _db_conn()
-    rows = conn.execute("""
-        SELECT b.id, b.session_id, substr(b.timestamp,1,19) AS dt,
-               COALESCE(b.game, 'limbo') AS game,
-               b.amount, b.result_value, COALESCE(b.result_display, '') AS rd,
-               b.state, b.profit, b.balance_after
-        FROM bets b ORDER BY b.id DESC LIMIT ?
-    """, (n,)).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute("""
+            SELECT b.id, b.session_id, substr(b.timestamp,1,19) AS dt,
+                   COALESCE(b.game, 'limbo') AS game,
+                   b.amount, b.result_value, COALESCE(b.result_display, '') AS rd,
+                   b.state, b.profit, b.balance_after
+            FROM bets b ORDER BY b.id DESC LIMIT ?
+        """, (n,)).fetchall()
+    finally:
+        conn.close()
+    return {"bets": [dict(zip(_LAST_BETS_COLS, r)) for r in rows]}
+
+
+def cmd_last_bets(n: int, as_json: bool = False):
+    """Show last N bets from database."""
+    try:
+        data = _last_bets_data(n)
+    except _CliError as e:
+        _cli_fail(e, as_json)
+        return
+    if as_json:
+        _print_json(data)
+        return
+    rows = [tuple(b[c] for c in _LAST_BETS_COLS) for b in data["bets"]]
 
     if not rows:
         console.print("[yellow]No bets found.[/]")
@@ -5528,32 +5630,75 @@ def _compute_streak_distribution(conn, session_id: int) -> dict:
 
 
 # ── cmd_session_bets ──────────────────────────────────────
-def cmd_session_bets(session_id: int):
-    """Show full detailed stats and bets for a specific session."""
-    init_db()
+_SESSION_BETS_COLS = ("id", "started_at", "ended_at", "currency", "game", "strategy",
+                      "base_bet", "multiplier", "total_bets", "wins", "losses", "profit",
+                      "wagered", "start_balance", "end_balance", "max_win_streak",
+                      "max_loss_streak", "highest_balance", "lowest_balance", "highest_win",
+                      "biggest_loss", "bets_per_minute", "bets_per_second", "peak_bps",
+                      "low_bps", "peak_bpm", "low_bpm")
+_SESSION_BET_ROW_COLS = ("id", "time", "game", "amount", "result_value", "result_display",
+                         "state", "profit", "balance_after")
+
+
+def _session_uptime_sec(started, ended):
+    """Seconds from started_at to ended_at (to now while running), or None when unparseable."""
+    try:
+        t0 = datetime.fromisoformat(started) if started else None
+        t1 = datetime.fromisoformat(ended) if ended else datetime.now()
+        return int((t1 - t0).total_seconds()) if t0 else None
+    except Exception:
+        return None
+
+
+def _session_bets_data(session_id: int) -> dict:
+    """One session's row, its uptime, its win and loss streak lengths, and its last 50 bets."""
     if not os.path.exists(DB_PATH):
-        console.print("[yellow]No database found.[/]")
-        return
+        raise _CliError("no_database", "No database found.")
+    init_db()
     conn = _db_conn()
-
-    sess = conn.execute("""
-        SELECT id, started_at, ended_at,
-               UPPER(currency), COALESCE(game, 'limbo'), strategy, base_bet, multiplier,
-               total_bets, wins, losses, profit, wagered,
-               start_balance, end_balance,
-               max_win_streak, max_loss_streak,
-               COALESCE(highest_balance, 0), COALESCE(lowest_balance, 0),
-               COALESCE(highest_win, 0), COALESCE(biggest_loss, 0),
-               COALESCE(bets_per_minute, 0), COALESCE(bets_per_second, 0),
-               COALESCE(peak_bps, 0), COALESCE(low_bps, 0),
-               COALESCE(peak_bpm, 0), COALESCE(low_bpm, 0)
-        FROM sessions WHERE id = ?
-    """, (session_id,)).fetchone()
-
-    if not sess:
-        console.print(f"[red]Session #{session_id} not found.[/]")
+    try:
+        sess = conn.execute("""
+            SELECT id, started_at, ended_at,
+                   UPPER(currency), COALESCE(game, 'limbo'), strategy, base_bet, multiplier,
+                   total_bets, wins, losses, profit, wagered,
+                   start_balance, end_balance,
+                   max_win_streak, max_loss_streak,
+                   COALESCE(highest_balance, 0), COALESCE(lowest_balance, 0),
+                   COALESCE(highest_win, 0), COALESCE(biggest_loss, 0),
+                   COALESCE(bets_per_minute, 0), COALESCE(bets_per_second, 0),
+                   COALESCE(peak_bps, 0), COALESCE(low_bps, 0),
+                   COALESCE(peak_bpm, 0), COALESCE(low_bpm, 0)
+            FROM sessions WHERE id = ?
+        """, (session_id,)).fetchone()
+        if not sess:
+            raise _CliError("session_not_found", f"Session #{session_id} not found.", style="red")
+        streaks = _compute_streak_distribution(conn, session_id)
+        bets = conn.execute("""
+            SELECT id, substr(timestamp,12,8), COALESCE(game, 'limbo'),
+                   amount, result_value, COALESCE(result_display, ''),
+                   state, profit, balance_after
+            FROM bets WHERE session_id = ? ORDER BY id DESC LIMIT 50
+        """, (session_id,)).fetchall()
+    finally:
         conn.close()
+    session = dict(zip(_SESSION_BETS_COLS, sess))
+    return {"session": session,
+            "uptime_sec": _session_uptime_sec(session["started_at"], session["ended_at"]),
+            "streaks": streaks,
+            "bets": [dict(zip(_SESSION_BET_ROW_COLS, r)) for r in bets]}
+
+
+def cmd_session_bets(session_id: int, as_json: bool = False):
+    """Show full detailed stats and bets for a specific session."""
+    try:
+        data = _session_bets_data(session_id)
+    except _CliError as e:
+        _cli_fail(e, as_json)
         return
+    if as_json:
+        _print_json(data)
+        return
+    sess = tuple(data["session"][c] for c in _SESSION_BETS_COLS)
 
     sid, started, ended, cur, game, strat, base, mult, bets, wins, losses, \
         profit, wagered, start_bal, end_bal, mws, mls, \
@@ -5578,18 +5723,11 @@ def cmd_session_bets(session_id: int):
     avg_s = "+" if avg_pnl >= 0 else ""
     game_label = GAMES.get(game, {}).get("label", game or "?")
 
-    # compute uptime
     uptime_str = "--"
-    try:
-        t0 = datetime.fromisoformat(started) if started else None
-        t1 = datetime.fromisoformat(ended) if ended else datetime.now()
-        if t0:
-            delta = int((t1 - t0).total_seconds())
-            h, rem = divmod(max(delta, 0), 3600)
-            m, s = divmod(rem, 60)
-            uptime_str = f"{h}h {m}m {s}s"
-    except Exception:
-        pass
+    if data["uptime_sec"] is not None:
+        h, rem = divmod(max(data["uptime_sec"], 0), 3600)
+        m, sec = divmod(rem, 60)
+        uptime_str = f"{h}h {m}m {sec}s"
 
     console.print(Rule(f"[bold cyan]Session #{sid} -- Full Stats[/]"))
     console.print(f"  [dim]Started:[/]       {(started or '?').replace('T', ' ')}")
@@ -5613,7 +5751,7 @@ def cmd_session_bets(session_id: int):
     console.print()
     console.print(Rule("[bold cyan]Streak Distribution[/]"))
 
-    dist = _compute_streak_distribution(conn, session_id)
+    dist = data["streaks"]
 
     loss_dist = dist["loss"]
     if loss_dist:
@@ -5652,13 +5790,7 @@ def cmd_session_bets(session_id: int):
         console.print("  [dim]No win streaks recorded[/]")
 
     # Recent Bets
-    rows = conn.execute("""
-        SELECT id, substr(timestamp,12,8), COALESCE(game, 'limbo'),
-               amount, result_value, COALESCE(result_display, ''),
-               state, profit, balance_after
-        FROM bets WHERE session_id = ? ORDER BY id DESC LIMIT 50
-    """, (session_id,)).fetchall()
-    conn.close()
+    rows = [tuple(b[c] for c in _SESSION_BET_ROW_COLS) for b in data["bets"]]
 
     if rows:
         console.print()
@@ -6108,6 +6240,57 @@ def _json_error(code: str, message: str) -> None:
     _print_json({"error": {"code": code, "message": message}})
 
 
+class _CliError(Exception):
+    """Empty or failed state of a command: a stable code, the message, its Rich style,
+    an optional hint line and the exit code (None keeps 0), as WolfBet reports them."""
+
+    def __init__(self, code: str, message: str, style: str = "yellow",
+                 hint: Optional[str] = None, exit_code: Optional[int] = None):
+        super().__init__(message)
+        self.code, self.message, self.style = code, message, style
+        self.hint, self.exit_code = hint, exit_code
+
+
+def _cli_report(err: _CliError, as_json: bool) -> None:
+    """Print a command's empty or failed state, as JSON or Rich."""
+    if as_json:
+        _json_error(err.code, err.message)
+    else:
+        console.print(f"[{err.style}]{err.message}[/]")
+        if err.hint:
+            console.print(f"[dim]{err.hint}[/]")
+
+
+def _cli_fail(err: _CliError, as_json: bool) -> None:
+    """Report a command's empty or failed state, then exit with its code."""
+    _cli_report(err, as_json)
+    if err.exit_code is not None:
+        sys.exit(err.exit_code)
+
+
+def _no_config_error() -> _CliError:
+    return _CliError("no_config", "No config saved yet -- run the wizard first.",
+                     hint="  Try: python3 stake.py --setup-only", exit_code=1)
+
+
+def _json_window(since, until, lane) -> dict:
+    return {"since": normalize_window_bound(since), "until": normalize_window_bound(until),
+            "lane": int(lane) if lane else None}
+
+
+def _span_dict(first, last, span_sec, bet_sec) -> dict:
+    return {"first": first.isoformat() if first else None,
+            "last": last.isoformat() if last else None,
+            "span_sec": span_sec, "bet_sec": bet_sec}
+
+
+def _span_range(span: dict) -> tuple:
+    """(first, last) datetimes back from a _span_dict, for the Rich renderer."""
+    if not span["first"]:
+        return None, None
+    return datetime.fromisoformat(span["first"]), datetime.fromisoformat(span["last"])
+
+
 def _lanes_status_json() -> None:
     """Every registry lane's state file (None when it never ran or can't be read) and whether
     it runs or pauses."""
@@ -6258,25 +6441,41 @@ def cmd_events_check() -> None:
         console.print(f"  Events: Redis unreachable at {shown} ({type(e).__name__})")
 
 
-def cmd_status():
+def _status_data() -> dict:
+    """This lane's state file as the daemon wrote it, and whether its pid is alive; a lane with
+    no state file yet is simply not running."""
     if not os.path.exists(STATE_PATH):
-        console.print("[yellow]No running session found.[/]")
-        return
+        return {"running": False, "state": None}
     try:
         with open(STATE_PATH) as f:
             d = json.load(f)
     except Exception:
-        console.print("[red]Could not read state file.[/]")
-        return
-
-    pid = d.get("pid", 0)
+        raise _CliError("state_unreadable", "Could not read state file.",
+                        style="red", exit_code=1) from None
     alive = False
+    pid = d.get("pid", 0)
     if pid:
         try:
             os.kill(pid, 0)
             alive = True
         except OSError:
             pass
+    return {"running": alive, "state": d}
+
+
+def cmd_status(as_json: bool = False):
+    try:
+        data = _status_data()
+    except _CliError as e:
+        _cli_fail(e, as_json)
+        return
+    if as_json:
+        _print_json(data)
+        return
+    if data["state"] is None:
+        console.print("[yellow]No running session found.[/]")
+        return
+    d, alive = data["state"], data["running"]
 
     status = "[bold green]RUNNING[/]" if alive else "[bold red]STOPPED[/]"
     p = d.get("profit", 0)
@@ -6777,18 +6976,45 @@ def _print_top_sessions_table(title: str, rows: list):
     console.print(t)
 
 
-def cmd_analytics(since: str = None, until: str = None, lane: int = None):
-    """Aggregates over all saved sessions, optionally windowed / per lane."""
+def _analytics_data(since: str = None, until: str = None, lane: int = None) -> dict:
+    """Aggregates over the sessions in the window: totals, time span, by game / strategy /
+    lane, top 5 each way."""
     if not os.path.exists(DB_PATH):
-        console.print("[yellow]No database found -- run a session first.[/]")
-        return
+        raise _CliError("no_database", "No database found -- run a session first.")
     init_db()  # sessions.lane on DBs the bot hasn't opened yet
     try:
-        where, wparams, wlabel = stats_date_window(since, until, lane)
+        where, wparams, _ = stats_date_window(since, until, lane)
     except ValueError as e:
-        console.print(f"[red]{e}[/]")
+        raise _CliError("invalid_window", str(e), style="red") from None
+    conn = _db_conn()
+    try:
+        span = _span_dict(*sessions_time_span(conn, where, wparams))
+    finally:
+        conn.close()
+    return {
+        "window": _json_window(since, until, lane),
+        "lifetime": _analytics_lifetime(where, wparams),
+        "span": span,
+        "by_game": _analytics_by_game(where, wparams),
+        "by_strategy": _analytics_by_strategy(where, wparams),
+        "by_lane": _analytics_by_lane(where, wparams),
+        "top_best": _analytics_top_sessions("profit_desc", 5, where, wparams),
+        "top_worst": _analytics_top_sessions("profit_asc", 5, where, wparams),
+    }
+
+
+def cmd_analytics(since: str = None, until: str = None, lane: int = None, as_json: bool = False):
+    """Aggregates over all saved sessions, optionally windowed / per lane."""
+    try:
+        data = _analytics_data(since, until, lane)
+    except _CliError as e:
+        _cli_fail(e, as_json)
         return
-    lifetime = _analytics_lifetime(where, wparams)
+    if as_json:
+        _print_json(data)
+        return
+    wlabel = stats_date_window(since, until, lane)[2]
+    lifetime = data["lifetime"]
     if lifetime["sessions_total"] == 0:
         console.print("[yellow]No sessions in the DB yet -- run a session first.[/]")
         return
@@ -6804,11 +7030,8 @@ def cmd_analytics(since: str = None, until: str = None, lane: int = None):
     ps = '+' if p >= 0 else ''
     grid = Table.grid(padding=(0, 2))
     grid.add_row("Total sessions:", f"{lifetime['sessions_total']:,}")
-    conn = _db_conn()
-    try:
-        a_first, a_last, a_span, a_bet = sessions_time_span(conn, where, wparams)
-    finally:
-        conn.close()
+    a_first, a_last = _span_range(data["span"])
+    a_span, a_bet = data["span"]["span_sec"], data["span"]["bet_sec"]
     if a_first:
         grid.add_row("Time range:", f"{a_first.isoformat(' ', 'seconds')} -> "
                                     f"{a_last.isoformat(' ', 'seconds')}")
@@ -6825,17 +7048,13 @@ def cmd_analytics(since: str = None, until: str = None, lane: int = None):
     grid.add_row("Worst session:",      f"{lifetime['worst_profit']:.8f}")
     console.print(Panel(grid, title="[bold]Overall[/]", border_style=pc))
 
-    _print_analytics_table("[bold]By game[/]", _analytics_by_game(where, wparams), "game", "Game")
-    _print_analytics_table("[bold]By strategy[/]", _analytics_by_strategy(where, wparams),
-                           "strategy", "Strategy")
-    by_lane = _analytics_by_lane(where, wparams)
-    if len(by_lane) > 1:
-        _print_analytics_table("[bold]By lane[/]", by_lane, "lane", "Lane")
+    _print_analytics_table("[bold]By game[/]", data["by_game"], "game", "Game")
+    _print_analytics_table("[bold]By strategy[/]", data["by_strategy"], "strategy", "Strategy")
+    if len(data["by_lane"]) > 1:
+        _print_analytics_table("[bold]By lane[/]", data["by_lane"], "lane", "Lane")
 
-    _print_top_sessions_table("[bold]Top 5 best sessions[/]",
-                              _analytics_top_sessions("profit_desc", 5, where, wparams))
-    _print_top_sessions_table("[bold]Top 5 worst sessions[/]",
-                              _analytics_top_sessions("profit_asc", 5, where, wparams))
+    _print_top_sessions_table("[bold]Top 5 best sessions[/]", data["top_best"])
+    _print_top_sessions_table("[bold]Top 5 worst sessions[/]", data["top_worst"])
 
     console.print("\n[dim]  Use --stats for recent sessions in detail, "
                   "or --session-bets ID to drill into one.[/]\n")
@@ -6912,12 +7131,89 @@ def _fmt_config_value(field: str, val) -> str:
     return str(val)
 
 
-def cmd_config_show():
-    """Print the saved config as a table. No wizard, no side effects."""
+def _config_show_value(field: str, val):
+    """A config value for JSON: credentials masked, streak pairs as lists, the rest as saved."""
+    if field == "proxy":
+        return mask_proxy(val) if val else None
+    if field == "events_url":
+        return _redact_url(val) if val else None
+    if isinstance(val, tuple):
+        return list(val)
+    return val
+
+
+def _pending_restarts() -> dict:
+    """Each running lane's saved changes it picks up only on a restart: {lane: [{key, running, saved}]}."""
+    pending = {}
+    for lane, d, alive in _read_lane_states():
+        rows = (d or {}).get("pending_restart") or {}
+        if alive and isinstance(rows, dict) and rows:
+            pending[str(lane)] = [{"key": k, "running": v[0], "saved": v[1]}
+                                  for k, v in sorted(rows.items())
+                                  if isinstance(v, list) and len(v) == 2]
+    return pending
+
+
+def _lane_rollout() -> dict:
+    """Which code each running lane runs during an update: {lane: new | waiting for session end | old}."""
+    return {str(lane): _lane_code(lane, d) for lane, d, alive in _read_lane_states() if alive}
+
+
+def _account_entry() -> dict:
+    """The Stake login lane 1 bets with, by vault id and label only: the access token, lockdown
+    token and cookie are never part of a JSON document, not even masked."""
+    info = vault_info(VAULT_SERVICE, state.key_ref, log=logger)
+    return {"key_ref": state.key_ref,
+            "label": info.label if info is not None else None,
+            "set": bool(state.access_token)}
+
+
+def _config_show_data() -> dict:
+    """Saved config without its secrets, the running daemon's live base bet, lanes and the
+    file's metadata."""
     if not load_config():
-        console.print("[yellow]No config saved yet -- run the wizard first.[/]")
-        console.print("[dim]  Try: python3 stake.py --setup-only[/]")
-        sys.exit(1)
+        raise _no_config_error()
+    config = {field: _config_show_value(field, getattr(state, field, None))
+              for field, _ in _CONFIG_SHOW_FIELDS}
+    live = _monitor_read_state()
+    if not (live and _monitor_get_pid(live)):
+        live = None
+    raw = _read_config_raw() or {}
+    overrides = {}
+    for lane in sorted(lane_registry(raw)):
+        ov = lane_overrides(raw, lane, _LANE_FORBIDDEN_KEYS)
+        if ov:
+            overrides[str(lane)] = {k: _config_show_value(k, v) for k, v in sorted(ov.items())}
+    try:
+        st = os.stat(CONFIG_PATH)
+        config_file = {"path": CONFIG_PATH, "mode": oct(st.st_mode & 0o777), "size": st.st_size}
+    except OSError:
+        config_file = None
+    return {
+        "account": _account_entry(),
+        "config": config,
+        "live_base_bet": (float(live["base_bet"])
+                          if live and live.get("base_bet") is not None else None),
+        "run_bumps": int(live.get("run_bumps") or 0) if live else None,
+        "lanes": lanes_count(raw),
+        "lane_split": lane_split(raw),
+        "lane_overrides": overrides,
+        "pending": _pending_restarts(),
+        "rollout": _lane_rollout(),
+        "config_file": config_file,
+    }
+
+
+def cmd_config_show(as_json: bool = False):
+    """Print the saved config, or the same as one JSON document. No wizard, no side effects."""
+    if as_json:
+        try:
+            _print_json(_config_show_data())
+        except _CliError as e:
+            _cli_fail(e, as_json)
+        return
+    if not load_config():
+        _cli_fail(_no_config_error(), False)
     tbl = Table(title=f"Stake AutoBot v{VERSION} -- Current Config",
                 title_style="bold cyan", show_lines=False)
     tbl.add_column("Field",       style="bold yellow", no_wrap=True)
@@ -6981,11 +7277,49 @@ def _parse_config_set_pairs(pairs: list) -> dict:
     return out
 
 
-def cmd_config_set(pairs: list):
+# Help for the settable keys --config-show does not list.
+_SCHEMA_HELP = {
+    "key_ref":   "Vault account this lane bets with (restart to apply)",
+    "proxy_ref": "Vault proxy this lane uses, off for none (restart to apply)",
+}
+
+
+def _config_schema_data() -> dict:
+    """Every key --config-set accepts: value rule, aliases, default, live reload, lane override, help."""
+    defaults = BotState()
+    aliases = {}
+    for alias, key in _TWEAK_ALIAS.items():
+        aliases.setdefault(key, []).append(alias)
+    helps = {**dict(_CONFIG_SHOW_FIELDS), **_SCHEMA_HELP}
+    keys = []
+    for key in sorted(_TWEAK_PARAMS):
+        keys.append({"key": key,
+                     "off_allowed": False,
+                     **_CONFIG_VALUE_RULES[key],
+                     "aliases": sorted(aliases.get(key, [])),
+                     "default": _config_show_value(key, getattr(defaults, key, None)),
+                     "live_reload": key in _LIVE_RELOAD_KEYS,
+                     "lane_overridable": key not in _LANE_FORBIDDEN_KEYS,
+                     "restart": _SETTINGS[key][0],
+                     "help": helps[key]})
+    for entry in keys:
+        for name in ("choices", "schemes"):
+            if name in entry:
+                entry[name] = list(entry[name])
+    return {"keys": keys,
+            "lanes": {"count": {"min": 1, "max": lanes_max(_read_config_raw() or {})},
+                      "split": {"choices": list(LANE_SPLIT_MODES)},
+                      "override_lanes": {"min": 2, "max": LANE_ID_MAX},
+                      "unset_values": list(LANE_UNSET_VALUES)}}
+
+
+def cmd_config_set(pairs: list, dry_run: bool = False, as_json: bool = False) -> int:
     """Apply KEY=VALUE to the saved config, then restart the lanes whose account changed."""
     before = _lane_accounts(_read_config_raw() or {})
-    _config_set_write(pairs)
-    _restart_changed_lanes(before, _lane_accounts(_read_config_raw() or {}))
+    rc = _config_set_write(pairs, dry_run, as_json)
+    if rc == 0 and not dry_run:
+        _restart_changed_lanes(before, _lane_accounts(_read_config_raw() or {}))
+    return rc
 
 
 def _lane_accounts(raw: dict) -> dict:
@@ -7035,45 +7369,129 @@ def _restart_changed_lanes(before: dict, after: dict) -> None:
             console.print(f"[yellow]Restart lane {lane} to apply: [cyan]stakectl restart {lane}[/][/]")
 
 
-def _config_set_write(pairs: list):
-    """Apply KEY=VALUE changes to the saved config, save, and SIGHUP a running daemon."""
+def _config_set_plan(pairs: list) -> dict:
+    """Validate every --config-set pair and work out the result, writing and signalling nothing.
+
+    Lane pairs are checked first and the base pairs last, the order the writes happen in, so
+    state ends up holding the new base config. Returns {"lanes": _plan_lane_changes result or
+    None, "parsed", "old", "before", "msgs"}. Raises _CliError with the message and exit code
+    the command has always used.
+    """
     for p in pairs:
         key = p.split("=", 1)[0].strip().lower().split(".", 1)[-1]
         if key in _SECRET_FIELDS or key in ("token", "lockdown"):
-            console.print(f"[red]Refusing to write {key} via --config-set.[/]")
-            console.print("[dim]  Credentials are set in the wizard (python3 stake.py --setup-only), "
-                          "never in shell history / process args.[/]")
-            sys.exit(2)
+            raise _CliError("credentials_refused", f"Refusing to write {key} via --config-set.",
+                            style="red", exit_code=2,
+                            hint="  Credentials are set in the wizard (python3 stake.py "
+                                 "--setup-only), never in shell history / process args.")
     # lanes=N, lanes_max=N, lane_split=MODE, laneK.name=NAME and laneK.key=value write the
     # lane registry directly.
     try:
         pairs, per_lane, block = split_registry_pairs(pairs)
     except ValueError as e:
-        console.print(f"[red]Invalid --config-set argument:[/] {e}")
-        sys.exit(2)
+        raise _CliError("invalid_argument", f"Invalid --config-set argument: {e}",
+                        style="red", exit_code=2) from None
+    plan = {"lanes": None, "parsed": {}, "old": {}, "before": {}, "msgs": []}
     if per_lane or block:
-        rc = _cmd_config_set_lanes(per_lane, block)
-        if rc:
-            sys.exit(rc)
+        plan["lanes"] = _plan_lane_changes(per_lane, block)
         if not pairs:
-            return
+            return plan
     try:
         parsed = _parse_config_set_pairs(pairs)
     except ValueError as e:
-        console.print(f"[red]Invalid --config-set argument:[/] {e}")
-        sys.exit(2)
+        raise _CliError("invalid_argument", f"Invalid --config-set argument: {e}",
+                        style="red", exit_code=2) from None
     if not load_config():
-        console.print("[yellow]No config saved yet -- run the wizard first.[/]")
-        console.print("[dim]  Try: python3 stake.py --setup-only[/]")
-        sys.exit(1)
-
-    old = {k: getattr(state, k, None) for k in parsed}
+        raise _no_config_error()
+    keys = list(_CONFIG_KEYS) + list(_STREAK_TUPLE_KEYS)
+    plan["before"] = {k: getattr(state, k, None) for k in keys}
+    plan["old"] = {k: getattr(state, k, None) for k in parsed}
     try:
-        mutation_msgs = _apply_mutation(parsed) or []
+        plan["msgs"] = _apply_mutation(parsed) or []
     except ValueError as e:
-        console.print(f"[red]Mutation failed:[/] {e}")
-        sys.exit(2)
+        raise _CliError("invalid_value", f"Mutation failed: {e}", style="red",
+                        exit_code=2) from None
+    plan["parsed"] = parsed
+    return plan
 
+
+def _dry_run_value(key: str, value):
+    if key in _STREAK_TUPLE_KEYS and isinstance(value, str):
+        value = parse_streak_delay(value)
+    return _config_show_value(key, value)
+
+
+def _config_dry_run_data(plan: dict) -> dict:
+    """The diff a config-set would write: base keys (given and derived), lane overrides, warnings.
+
+    A lane entry with removed=True drops the override, so the lane uses the base value again.
+    """
+    def entry(key, old, new):
+        return {"key": key, "old": _dry_run_value(key, old), "new": _dry_run_value(key, new),
+                "apply": "live" if key in _LIVE_RELOAD_KEYS or key == "name" else "restart"}
+
+    base, lanes, warnings = [], {}, []
+    lane_plan = plan["lanes"] or {}
+    for c in lane_plan.get("changes", []):
+        if c["lane"] is None:
+            # Count and bet shares change without a restart; budget shares wait for each lane's.
+            budget = c["key"] == "lane_split" and bool({c["old"], c["new"]} & {"budget", "both"})
+            base.append({**entry(c["key"], c["old"], c["new"]),
+                         "apply": "restart" if budget else "live"})
+        else:
+            lanes.setdefault(str(c["lane"]), []).append(
+                {**entry(c["key"], c["old"], c["new"]), "removed": c["removed"]})
+    if plan["parsed"]:
+        for k in plan["parsed"]:
+            base.append(entry(k, plan["old"][k], getattr(state, k, None)))
+        for k, v in plan["before"].items():
+            if k not in plan["parsed"] and getattr(state, k, None) != v:
+                base.append(entry(k, v, getattr(state, k, None)))
+    if (any(c["lane"] is None for c in lane_plan.get("changes", []))
+            and (lane_plan["split"] or lane_split(lane_plan["raw"])) in ("budget", "both")):
+        warnings.append("Budget shares update when each lane restarts: stakectl restart K.")
+    warnings += [m[1:].strip() for m in plan["msgs"] if isinstance(m, str) and m.startswith("⚠")]
+    return {"base": base, "lanes": lanes, "warnings": warnings}
+
+
+def _print_config_dry_run(data: dict) -> None:
+    console.print(Rule("[bold cyan]Dry run: nothing saved[/]"))
+    rows = [("", e) for e in data["base"]]
+    rows += [(f"lane{lane}.", e) for lane, entries in data["lanes"].items() for e in entries]
+    for prefix, e in rows:
+        new = "base" if e.get("removed") else _fmt_config_value(e["key"], e["new"])
+        console.print(f"  [yellow]{prefix}{escape(e['key'])}[/]: "
+                      f"[dim]{_fmt_config_value(e['key'], e['old'])}[/]"
+                      f"  ->  [green]{new}[/]  [dim]({e['apply']})[/]")
+    for w in data["warnings"]:
+        console.print(f"  [yellow]⚠ {w}[/]")
+
+
+def _config_set_write(pairs: list, dry_run: bool = False, as_json: bool = False) -> int:
+    """Apply KEY=VALUE to the saved config, save, SIGHUP the running lanes.
+
+    Every pair is validated before anything is written, so a bad pair leaves the file and the
+    running lanes untouched. With dry_run, print the diff instead (JSON with as_json) and write
+    or signal nothing.
+    """
+    try:
+        plan = _config_set_plan(pairs)
+    except _CliError as e:
+        _cli_report(e, as_json)
+        return e.exit_code or 0
+    if dry_run:
+        data = _config_dry_run_data(plan)
+        if as_json:
+            _print_json(data)
+        else:
+            _print_config_dry_run(data)
+        return 0
+    if plan["lanes"]:
+        _write_lane_plan(plan["lanes"])
+    parsed = plan["parsed"]
+    if not parsed:
+        return 0
+    old, mutation_msgs = plan["old"], plan["msgs"]
     save_config()
     console.print(Rule("[bold cyan]Config updated[/]"))
     for k in parsed:
@@ -7091,12 +7509,12 @@ def _config_set_write(pairs: list):
     try:
         if not os.path.exists(PID_PATH):
             console.print("[dim]Daemon not running; changes apply on next start.[/]")
-            return
+            return 0
         with open(PID_PATH) as f:
             daemon_pid = int(f.read().strip())
         if not hasattr(signal, "SIGHUP"):
             console.print("[dim]SIGHUP not supported on this platform; restart the daemon to apply.[/]")
-            return
+            return 0
         os.kill(daemon_pid, signal.SIGHUP)
         console.print("[dim]Daemon reloaded live config.[/]")
     except (OSError, ValueError):
@@ -7106,6 +7524,7 @@ def _config_set_write(pairs: list):
         n_lanes = _signal_lane_daemons([k for k in lane_ids(_read_config_raw() or {}) if k > 1])
         if n_lanes:
             console.print(f"[dim]{n_lanes} more lane(s) reloaded live config.[/]")
+    return 0
 
 
 def _read_config_raw() -> Optional[dict]:
@@ -7210,86 +7629,114 @@ def _signal_share_change(before: dict, after: dict) -> None:
                       "[cyan]stakectl restart K[/].[/]")
 
 
-def _cmd_config_set_lanes(per_lane: dict, block: dict) -> int:
-    """Write lanes=N, lanes_max, lane_split, lane names and overrides to the registry; SIGHUP
-    the lanes touched. Nothing is written when any of it is refused."""
+def _plan_lane_changes(per_lane: dict, block: dict) -> dict:
+    """Validate lanes=N, lanes_max, lane_split, lane names and overrides and build the lanes block.
+
+    Returns {"raw": config with the new registry, "before": the config as read, "reg",
+    "next_id", "split", "limit", "count", "changes": [...], "lanes": [K, ...]}; each change is
+    {lane (None for the lanes-wide settings), key, old, new, removed}.
+    """
     raw = _read_config_raw()
     if raw is None:
-        console.print("[yellow]No config saved yet -- run the wizard first.[/]")
-        return 1
+        raise _CliError("no_config", "No config saved yet -- run the wizard first.", exit_code=1)
     before = json.loads(json.dumps(raw))
     reg = lane_registry(raw)
     next_id = next_lane_id(raw, reg)
     count, split, limit = block.get("count"), block.get("split"), block.get("max")
-    lines, restart_notes = [], {}
+    changes = []
     effective_limit = limit if limit is not None else lanes_max(raw)
     if limit is not None:
-        lines.append(f"  [yellow]lanes_max[/]: [dim]{lanes_max(raw)}[/]  ->  [green]{limit}[/]")
+        changes.append({"lane": None, "key": "lanes_max", "old": lanes_max(raw), "new": limit,
+                        "removed": False})
     if count is not None:
         if count > effective_limit:
-            console.print(f"[red]Invalid --config-set argument:[/] lanes must be "
-                          f"1-{effective_limit}, got {count}")
-            console.print("[dim]  Raise the limit with: stakectl lanes --max N[/]")
-            return 2
-        lines.append(f"  [yellow]lanes[/]: [dim]{lanes_count(raw)}[/]  ->  [green]{count}[/]")
+            raise _CliError("invalid_argument",
+                            f"Invalid --config-set argument: lanes must be 1-{effective_limit}, "
+                            f"got {count}", style="red", exit_code=2,
+                            hint="  Raise the limit with: stakectl lanes --max N")
+        changes.append({"lane": None, "key": "lanes", "old": lanes_count(raw), "new": count,
+                        "removed": False})
         try:
             next_id = set_enabled_count(reg, count, next_id)
         except ValueError as e:
-            console.print(f"[red]Invalid --config-set argument:[/] {e}")
-            return 2
+            raise _CliError("invalid_argument", f"Invalid --config-set argument: {e}",
+                            style="red", exit_code=2) from None
     running = sum(1 for entry in reg.values() if entry["enabled"])
     if limit is not None and limit < running:
-        console.print(f"[red]Invalid --config-set argument:[/] lanes_max can't be below the "
-                      f"{running} lane(s) configured")
-        return 2
+        raise _CliError("invalid_argument",
+                        f"Invalid --config-set argument: lanes_max can't be below the "
+                        f"{running} lane(s) configured", style="red", exit_code=2)
     if split is not None:
-        lines.append(f"  [yellow]lane_split[/]: [dim]{lane_split(raw)}[/]  ->  [green]{split}[/]  "
-                     f"[dim]({LANE_SPLIT_HELP[split]})[/]")
+        changes.append({"lane": None, "key": "lane_split", "old": lane_split(raw), "new": split,
+                        "removed": False})
     for lane, lane_pairs in sorted(per_lane.items()):
         names = [p.split("=", 1)[1] for p in lane_pairs if p.startswith("name=")]
         lane_pairs = [p for p in lane_pairs if not p.startswith("name=")]
         entry = reg.setdefault(lane, {"name": default_lane_name(lane), "enabled": False,
                                       "overrides": {}})
         for name in names[-1:]:
-            lines.append(f"  [yellow]lane{lane}.name[/]: [dim]{escape(entry['name'])}[/]  ->  "
-                         f"[green]{escape(name)}[/]")
+            changes.append({"lane": lane, "key": "name", "old": entry["name"], "new": name,
+                            "removed": False})
             entry["name"] = name
         if not lane_pairs:
             continue
         try:
             sets, removals = _lane_override_changes(lane_pairs)
         except ValueError as e:
-            console.print(f"[red]Invalid lane{lane} override:[/] {e}")
-            return 2
+            raise _CliError("invalid_lane_override", f"Invalid lane{lane} override: {e}",
+                            style="red", exit_code=2) from None
         ov = entry["overrides"]
-        restart_notes[lane] = _restart_only(list(sets) + list(removals))
         for k in sorted(removals):
-            ov.pop(k, None)
-            lines.append(f"  [yellow]lane{lane}.{k}[/]: [dim]override removed (uses base)[/]")
+            changes.append({"lane": lane, "key": k, "old": ov.pop(k, None), "new": None,
+                            "removed": True})
         for k, v in sets.items():
+            changes.append({"lane": lane, "key": k, "old": ov.get(k), "new": v, "removed": False})
             ov[k] = v
-            shown = parse_streak_delay(v) if k in _STREAK_TUPLE_KEYS else v
-            lines.append(f"  [yellow]lane{lane}.{k}[/]  ->  [green]{_fmt_config_value(k, shown)}[/]")
-    _save_lane_registry(raw, reg, max(next_id, max(reg) + 1), split, limit)
+    return {"raw": raw, "before": before, "reg": reg, "next_id": max(next_id, max(reg) + 1),
+            "split": split, "limit": limit, "count": count, "changes": changes,
+            "lanes": sorted(per_lane)}
+
+
+def _write_lane_plan(lp: dict) -> None:
+    """Write the planned lane registry, print each change and SIGHUP the lanes it touched."""
+    lines, waiting = [], {}
+    for c in lp["changes"]:
+        k, lane = c["key"], c["lane"]
+        if lane is None and k in ("lanes", "lanes_max"):
+            lines.append(f"  [yellow]{k}[/]: [dim]{c['old']}[/]  ->  [green]{c['new']}[/]")
+        elif lane is None:
+            lines.append(f"  [yellow]lane_split[/]: [dim]{c['old']}[/]  ->  [green]{c['new']}[/]  "
+                         f"[dim]({LANE_SPLIT_HELP[c['new']]})[/]")
+        elif k == "name":
+            lines.append(f"  [yellow]lane{lane}.name[/]: [dim]{escape(c['old'])}[/]  ->  "
+                         f"[green]{escape(c['new'])}[/]")
+        else:
+            waiting.setdefault(lane, []).append(k)
+            if c["removed"]:
+                lines.append(f"  [yellow]lane{lane}.{k}[/]: [dim]override removed (uses base)[/]")
+            else:
+                v = c["new"]
+                shown = parse_streak_delay(v) if k in _STREAK_TUPLE_KEYS else v
+                lines.append(f"  [yellow]lane{lane}.{k}[/]  ->  [green]{_fmt_config_value(k, shown)}[/]")
+    _save_lane_registry(lp["raw"], lp["reg"], lp["next_id"], lp["split"], lp["limit"])
     console.print(Rule("[bold cyan]Lane config updated[/]"))
     for line in lines:
         console.print(line)
     console.print(f"\n[dim]Saved to[/] [cyan]{CONFIG_PATH}[/]")
-    for lane, keys in sorted(restart_notes.items()):
-        if keys:
-            console.print(f"[yellow]Restart lane {lane} to apply:[/] {', '.join(keys)} "
+    for lane, keys in sorted(waiting.items()):
+        if later := _restart_only(keys):
+            console.print(f"[yellow]Restart lane {lane} to apply:[/] {', '.join(later)} "
                           f"[dim](stakectl restart {lane}).[/]")
-    if per_lane:
-        n = _signal_lane_daemons(sorted(per_lane))
+    if lp["lanes"]:
+        n = _signal_lane_daemons(lp["lanes"])
         if n:
             console.print(f"[dim]{n} running lane(s) reloaded live config "
                           "(restart-only fields apply on the next start).[/]")
-    if count is not None:
-        _signal_share_change(before, raw)
-    elif split is not None:
+    if lp["count"] is not None:
+        _signal_share_change(lp["before"], lp["raw"])
+    elif lp["split"] is not None:
         console.print("[dim]lane_split applies on the next lane start -- run "
                       "[cyan]stakectl restart[/].[/]")
-    return 0
 
 
 def cmd_lane_add(name: str, src=None) -> int:
@@ -7831,6 +8278,8 @@ def main():
                        help="Change saved config without the wizard; a running daemon reloads "
                             "live-safe keys (SIGHUP). Aliases match the T hotkey (delay=0.35, "
                             "maxprofit=0.005, dbmode=sync, ...). Credentials are refused.")
+    group.add_argument("--config-schema", action="store_true",
+                       help="Print every key --config-set accepts as JSON (type, rules, default)")
     group.add_argument("--cleanup", nargs="?", type=int, metavar="DAYS", const=-1,
                        help="Purge bet rows of sessions older than DAYS (default: purge_days, "
                             "clamped 1-30). Session rows are kept.")
@@ -7869,8 +8318,12 @@ def main():
                         help=f"Parallel lane to run or inspect (1-{LANE_ID_MAX}, default 1): "
                              "--daemon / --status / --monitor / --stop / --diagnose act on "
                              "that lane; with --stats/--analytics only its sessions")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="With --config-set: validate and show the changes, save nothing")
     parser.add_argument("--json", action="store_true",
-                        help="With --stats or --lanes-status: print one JSON document to stdout")
+                        help="With --status, --config-show, --stats, --analytics, --last-bets, "
+                             "--session-bets, --lanes-status, --config-schema or --config-set "
+                             "--dry-run: print one JSON document to stdout")
     parser.add_argument("--before", type=int, metavar="ID",
                         help="With --stats --json: only sessions older than #ID (page back)")
     parser.add_argument("--key-label", metavar="LABEL", help="With --key-put: a label (default: the id)")
@@ -7905,8 +8358,16 @@ def main():
 
     args = parser.parse_args()
 
-    if args.json and not (args.stats or args.lanes_status):
-        sys.stderr.write("--json works with --stats and --lanes-status\n")
+    if args.dry_run and not args.config_set:
+        sys.stderr.write("--dry-run works with --config-set only\n")
+        sys.exit(2)
+    json_reads = (args.status, args.config_show, args.stats, args.analytics, args.last_bets,
+                  args.session_bets is not None, args.lanes_status, args.config_schema,
+                  args.dry_run)
+    if args.json and not any(json_reads):
+        sys.stderr.write("--json works with --status, --config-show, --stats, --analytics, "
+                         "--last-bets, --session-bets, --lanes-status, --config-schema and "
+                         "--config-set --dry-run\n")
         sys.exit(2)
     if args.before is not None and not (args.stats and args.json):
         sys.stderr.write("--before works with --stats --json\n")
@@ -7950,7 +8411,7 @@ def main():
         args.resume = True
 
     if args.status:
-        cmd_status()
+        cmd_status(as_json=args.json)
         return
     if args.stop:
         cmd_stop()
@@ -7966,22 +8427,24 @@ def main():
                   before=args.before)
         return
     if args.analytics:
-        cmd_analytics(since=args.since, until=args.until, lane=args.lane)
+        cmd_analytics(since=args.since, until=args.until, lane=args.lane, as_json=args.json)
         return
     if args.monitor:
         cmd_monitor()
         return
     if args.last_bets:
-        cmd_last_bets(args.last_bets)
+        cmd_last_bets(args.last_bets, as_json=args.json)
         return
     if args.session_bets is not None:
-        cmd_session_bets(args.session_bets)
+        cmd_session_bets(args.session_bets, as_json=args.json)
         return
     if args.config_show:
-        cmd_config_show()
+        cmd_config_show(as_json=args.json)
         return
     if args.config_set:
-        cmd_config_set(args.config_set)
+        sys.exit(cmd_config_set(args.config_set, dry_run=args.dry_run, as_json=args.json))
+    if args.config_schema:
+        _print_json(_config_schema_data())
         return
     if args.cleanup is not None:
         cmd_cleanup(None if args.cleanup == -1 else args.cleanup)

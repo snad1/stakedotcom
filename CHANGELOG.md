@@ -1,5 +1,13 @@
 # Changelog
 
+## CLI v1.25.0 - status, config, analytics and bets as JSON (2026-12-03)
+
+- `--json` now works with `--status`, `--config-show`, `--analytics`, `--last-bets` and `--session-bets`: one document on stdout in WolfBet's envelope (`{"v":1,...}`), the shapes goated prints. Errors are `{"v":1,"error":{"code","message"}}`: `state_unreadable` and `no_config` exit 1; `no_database`, `session_not_found` and `invalid_window` exit 0. A read with no database no longer creates one.
+- `config-show --json` names the Stake login by its vault id and label (`account`) and never carries the access token, lockdown token or cookie, not even masked; the proxy and events URL have no user or password.
+- The state file, `--status --json` and the `stake:state` event carry `block_reason` (`cloudflare`, `kasada` or `worker_key` while that block is the lane's last error, else null) and `cf_expires_at` (when the Cloudflare cookies the lane uses stop being reused, null without cookies). Nothing new runs per bet: the reason is kept with the error message and clears when the next bet or error replaces it.
+- New `--config-schema` prints every key `--config-set` accepts (type, bounds, choices, aliases, default, live or restart, lane override, help). `--config-set ... --dry-run [--json]` validates and shows the change without saving or signalling a lane.
+- `--config-set` checks every pair before it writes: a refused pair after lane pairs no longer saves the lanes. Messages and exit codes are unchanged. "Could not read state file." now exits 1. The Rich views are otherwise unchanged, proven by snapshots taken before the change.
+
 ## CLI v1.24.0 - bets, state and lifecycle stream to the dashboard (2026-12-02)
 
 - New config keys `events_enabled` (off by default) and `events_url` (a `redis://`, `rediss://` or `unix://` URL; `STAKE_EVENTS_URL` fills in a config without one). Both apply live through SIGHUP and are shared by every lane.

@@ -761,9 +761,7 @@ def test_config_show_without_config_exits():
 
 @pytest.mark.parametrize("pair", ["access_token=x", "lockdown_token=x", "cookie=x"])
 def test_config_set_refuses_credentials(pair, saved_config):
-    with pytest.raises(SystemExit) as e:
-        st.cmd_config_set([pair])
-    assert e.value.code == 2
+    assert st.cmd_config_set([pair]) == 2
 
 
 def test_config_set_saves_and_reports(saved_config, capsys):
@@ -778,9 +776,7 @@ def test_config_set_saves_and_reports(saved_config, capsys):
 
 
 def test_config_set_bad_value_exits(saved_config):
-    with pytest.raises(SystemExit) as e:
-        st.cmd_config_set(["maxbets=abc"])
-    assert e.value.code == 2
+    assert st.cmd_config_set(["maxbets=abc"]) == 2
 
 
 def test_config_set_sighups_running_daemon(saved_config, monkeypatch, capsys):
@@ -819,7 +815,10 @@ def test_main_dispatches_new_commands(monkeypatch):
     for argv in (["--config-show"], ["--config-set", "delay=0"], ["--cleanup"], ["--cleanup", "5"],
                  ["--benchmark"], ["--diagnose"]):
         monkeypatch.setattr(sys, "argv", ["stake.py", *argv])
-        st.main()
+        try:
+            st.main()
+        except SystemExit as e:   # config-set exits with its own code
+            assert argv[0] == "--config-set" and not e.code
     assert [c[0] for c in called] == ["cmd_config_show", "cmd_config_set", "cmd_cleanup",
                                       "cmd_cleanup", "cmd_benchmark", "cmd_diagnose"]
     assert called[2][1] == (None,) and called[3][1] == (5,)
