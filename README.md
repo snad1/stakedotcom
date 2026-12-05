@@ -50,7 +50,7 @@ python3 stake.py
 
 # 3. You'll need from your browser DevTools (F12 → Network tab → any stake.com request):
 #    - x-access-token (from request headers)
-#    - x-lockdown-token (from request headers)
+#    - x-lockdown-token (from request headers; optional, Stake's site may not send it)
 
 # 4. Resume with saved config
 python3 stake.py --resume
@@ -402,7 +402,7 @@ sqlite3 ~/.stake_autobot.db "SELECT state, COUNT(*), SUM(profit) FROM bets GROUP
 
 Base URLs: `https://stake.bet/_api/casino` (primary), `https://stake.com/_api/casino` (fallback)
 
-Auth headers: `x-access-token`, `x-lockdown-token` (from browser DevTools)
+Auth headers: `x-access-token`, and `x-lockdown-token` only when the login has one (from browser DevTools)
 
 ---
 
