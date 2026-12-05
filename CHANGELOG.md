@@ -1,5 +1,11 @@
 # Changelog
 
+## CLI v1.26.0 - vault keys as JSON for the dashboard (2026-12-04)
+
+- `--json` now works with `--key-list`, `--key-put`, `--key-rotate` and `--key-delete`: `{"keys":[...]}`, `{"key":{...},"note":...}` and `{"deleted":ID}` in goated's shapes (id, label, kind, last 4, owner, added, rotated, lanes using it). Refusals are `{"v":1,"error":{"code","message"}}` with `key_exists`, `key_unknown`, `key_in_use`, `invalid_secret` or `invalid_argument` (exit 2) and `vault_unavailable` (exit 1). No secret is ever printed or logged.
+- New `--key-owner USER` with `--key-put` records the dashboard user who added the key; a rotate keeps it.
+- An account whose access token, lockdown token or cookie line is empty is refused with `<field> is missing` and nothing is saved. The Rich output is otherwise unchanged; `stakectl` is unchanged.
+
 ## CLI v1.25.0 - status, config, analytics and bets as JSON (2026-12-03)
 
 - `--json` now works with `--status`, `--config-show`, `--analytics`, `--last-bets` and `--session-bets`: one document on stdout in WolfBet's envelope (`{"v":1,...}`), the shapes goated prints. Errors are `{"v":1,"error":{"code","message"}}`: `state_unreadable` and `no_config` exit 1; `no_database`, `session_not_found` and `invalid_window` exit 0. A read with no database no longer creates one.

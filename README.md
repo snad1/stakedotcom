@@ -332,6 +332,7 @@ stakectl restart --rolling        # Restart every running lane at its own sessio
 stakectl update --critical     # Update and restart every lane now (plain update rolls each lane at its session end)
 stakectl key add friend-a      # A friend's login (access token, lockdown token, cookie) at hidden prompts, kept in the host vault
 stakectl key list | rotate ID | delete ID   # Vault logins, proxies (--kind proxy) and the Telegram token (--kind telegram)
+python3 stake.py --key-list --json   # The vault keys as one JSON document for the dashboard (no secrets)
 stakectl config-set lane3.key_ref=friend-a lane3.currency=trx lane3.proxy=socks5://10.0.0.9:1080  # Lane 3 on a friend's account and IP; only lane 3 restarts
 stakectl diagnose           # Bottleneck analysis of the running session
 stakectl benchmark [N] [--lanes M]  # Time N probe requests

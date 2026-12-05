@@ -6,51 +6,124 @@
 +----------------------------------------------------------+
 """
 
-import os, sys, json, time, sqlite3, threading, signal, random, string, argparse, logging, re, math, queue, csv
+import argparse
+import csv
 import fcntl
 import hashlib
-from urllib.parse import urlsplit
-from datetime import datetime, timedelta
+import json
+import logging
+import math
+import os
+import queue
+import random
+import re
+import signal
+import sqlite3
+import string
+import sys
+import threading
+import time
 from collections import deque
-from typing import Optional, List
+from datetime import datetime, timedelta
 from logging.handlers import TimedRotatingFileHandler
-from shared.core.session_rules import (
-    RECURRING_DELAY_MAX, clamp, parse_streak_delay, record_outcome,
-    restart_delay_for, should_restart, streak_delay_for,
-    streak_reset_stop_reason, streak_reset_triggered, streakbet_loss_factor,
+from urllib.parse import urlsplit
+
+from shared.core.database import (
+    cleanup_live_bets,
+    cleanup_old_bets,
+    ensure_sessions_lane,
 )
-from shared.core.stats import (fmt_duration, normalize_window_bound, sessions_time_span,
-                                stats_date_window)
-from shared.core.database import ensure_sessions_lane, cleanup_old_bets, cleanup_live_bets
-from shared.core.diagnostics import percentile, benchmark_verdict
-from shared.core.net import validate_proxy, mask_proxy
-from shared.core.validation import finite_float
+from shared.core.diagnostics import benchmark_verdict, percentile
 from shared.core.events import EVENTS_URL_SCHEMES, EventPublisher, validate_events_url
+from shared.core.net import mask_proxy, validate_proxy
+from shared.core.session_rules import (
+    RECURRING_DELAY_MAX,
+    clamp,
+    parse_streak_delay,
+    record_outcome,
+    restart_delay_for,
+    should_restart,
+    streak_delay_for,
+    streak_reset_stop_reason,
+    streak_reset_triggered,
+    streakbet_loss_factor,
+)
+from shared.core.stats import (
+    fmt_duration,
+    normalize_window_bound,
+    sessions_time_span,
+    stats_date_window,
+)
+from shared.core.validation import finite_float
+
 # The lane registry, its writers and the account vault came with casino-shared 0.12.0; an
 # older install lacks them, so say how to fix it instead of a traceback.
 try:
     from shared.core.lanes import (
-        LANES_MAX, LANE_SPLIT_HELP, LANE_SPLIT_MODES, LANE_UNSET_VALUES,
-        lane_path, lanes_count, lane_split, lane_config,
-        lane_overrides, split_budget_on, split_base_bet,
-        check_lane_keys, lane_share, lane_equity, lane_budget_exceeded, recommend_lanes,
-        LANE_ID_MAX, LANE_NAME_HELP, LANE_NAME_RE, default_lane_name, lane_file_ids, lane_ids,
-        lane_name, lane_registry, lanes_max, next_lane_id, registry_block,
-        set_enabled_count, split_registry_pairs, account_lanes, lane_account,
-        request_drain, take_drain,
+        LANE_ID_MAX,
+        LANE_NAME_HELP,
+        LANE_NAME_RE,
+        LANE_SPLIT_HELP,
+        LANE_SPLIT_MODES,
+        LANE_UNSET_VALUES,
+        LANES_MAX,
+        account_lanes,
+        check_lane_keys,
+        default_lane_name,
+        lane_account,
+        lane_budget_exceeded,
+        lane_config,
+        lane_equity,
+        lane_file_ids,
+        lane_ids,
+        lane_name,
+        lane_overrides,
+        lane_path,
+        lane_registry,
+        lane_share,
+        lane_split,
+        lanes_count,
+        lanes_max,
+        next_lane_id,
+        recommend_lanes,
+        registry_block,
+        request_drain,
+        set_enabled_count,
+        split_base_bet,
+        split_budget_on,
+        split_registry_pairs,
+        take_drain,
     )
     from shared.core.vault import (
-        KEY_ID_RE, Vault, VaultError, check_account, check_secret, vault_account, vault_info,
+        KEY_ID_RE,
+        Vault,
+        VaultError,
+        check_account,
+        check_secret,
+        vault_account,
+        vault_info,
         vault_secret,
     )
 except ImportError:
     print("casino-shared 0.12.0 or newer is needed: run stakectl update", file=sys.stderr)
     sys.exit(1)
 from shared.core.run_increment import (
-    PROFIT_INCREMENT_SCOPES, check_profit_increment, db_max_session_id,
-    increment_on, load_run, next_milestone, parse_scope, resume_base_bet,
-    run_is_stale, run_path, run_profit_done, save_run, bumps_for_base, rebaseline,
+    PROFIT_INCREMENT_SCOPES,
+    bumps_for_base,
+    check_profit_increment,
+    db_max_session_id,
+    increment_on,
+    load_run,
+    next_milestone,
+    parse_scope,
+    rebaseline,
+    resume_base_bet,
+    run_is_stale,
+    run_path,
+    run_profit_done,
+    save_run,
 )
+
 try:
     import readline
 except ImportError:
@@ -58,16 +131,16 @@ except ImportError:
 
 try:
     import requests
+    from rich import box
+    from rich.align import Align
     from rich.console import Console, Group
     from rich.layout import Layout
+    from rich.markup import escape
     from rich.panel import Panel
+    from rich.prompt import Confirm, Prompt
+    from rich.rule import Rule
     from rich.table import Table
     from rich.text import Text
-    from rich.prompt import Prompt, Confirm
-    from rich.align import Align
-    from rich.rule import Rule
-    from rich.markup import escape
-    from rich import box
 except ImportError:
     print("Missing dependencies. Run:  pip install requests rich")
     sys.exit(1)
@@ -190,7 +263,7 @@ def _cf_cache_save():
         except OSError:
             pass
 
-def _cf_expires_at() -> Optional[str]:
+def _cf_expires_at() -> str | None:
     """When the Cloudflare cookies this lane uses stop being reused (ISO time), or None."""
     if not (_cf_cookie_str and _cf_cookie_at):
         return None
@@ -384,7 +457,7 @@ def _solve_cf_playwright(site_url: str) -> bool:
                     except Exception:
                         pass
                     _cf_cache_save()
-                    console.print(f"  [green]Got cf_clearance via Playwright[/]")
+                    console.print("  [green]Got cf_clearance via Playwright[/]")
                     browser.close()
                     return True
                 page.wait_for_timeout(1000)
@@ -405,7 +478,7 @@ def _solve_cf_playwright(site_url: str) -> bool:
         return False
 
 
-def _find_chrome_binary() -> Optional[str]:
+def _find_chrome_binary() -> str | None:
     """Locate any Chrome/Chromium binary: system Chrome → Playwright API → cache search."""
     for p in ("/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
               "/usr/bin/chromium", "/usr/bin/chromium-browser",
@@ -476,6 +549,7 @@ def _solve_cf_nodriver(site_url: str) -> bool:
         return False
     try:
         import asyncio
+
         import nodriver as uc
     except ImportError:
         return False
@@ -505,7 +579,7 @@ def _solve_cf_nodriver(site_url: str) -> bool:
             for i in range(45):
                 try:
                     cookies = await asyncio.wait_for(browser.cookies.get_all(), timeout=5)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     cookies = []
                 cf = next((c for c in cookies if c.name == "cf_clearance"), None)
                 if cf:
@@ -529,7 +603,7 @@ def _solve_cf_nodriver(site_url: str) -> bool:
 
     try:
         return asyncio.run(asyncio.wait_for(_run(), timeout=120))
-    except asyncio.TimeoutError:
+    except TimeoutError:
         console.print("  [red]nodriver: hard 120s timeout -- process was hanging[/]")
         return False
     except Exception as e:
@@ -559,7 +633,7 @@ PRESET_PATH  = os.path.expanduser("~/.stake_presets.json")
 DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_autobot.drain"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.25.0"
+VERSION      = "1.26.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -960,7 +1034,7 @@ def _account_fields() -> dict:
     return {f: getattr(state, f) or "" for f in ACCOUNT_FIELDS}
 
 
-def _active_account(config: dict, key_ref: str = VAULT_KEY_ID) -> Optional[dict]:
+def _active_account(config: dict, key_ref: str = VAULT_KEY_ID) -> dict | None:
     """The login this lane bets with. For `default`: the config's copy (only there while the
     vault can't take it), else the vault. Any other account comes from the vault only."""
     if key_ref == VAULT_KEY_ID and config.get("access_token"):
@@ -1135,7 +1209,7 @@ def _reload_live_config() -> dict:
     return changed
 
 
-def _redact_url(url: Optional[str]) -> str:
+def _redact_url(url: str | None) -> str:
     """Show an events URL as scheme://host[:port] (unix: the socket path), never credentials."""
     if not url:
         return "off"
@@ -1273,8 +1347,16 @@ RULE_ACTIONS = {
 
 
 class StrategyRule:
-    __slots__ = ("cond_type", "cond_field", "cond_mode", "cond_value",
-                 "cond_trigger", "action", "action_value", "description")
+    __slots__ = (
+        "action",
+        "action_value",
+        "cond_field",
+        "cond_mode",
+        "cond_trigger",
+        "cond_type",
+        "cond_value",
+        "description",
+    )
 
     def __init__(self, cond_type="", cond_field="", cond_mode="", cond_value=0.0,
                  cond_trigger="", action="", action_value=0.0, description=""):
@@ -1549,7 +1631,7 @@ def apply_rules(bet_state: str):
             _apply_action(rule)
 
 
-def _load_rules_from_text(text: str) -> List[StrategyRule]:
+def _load_rules_from_text(text: str) -> list[StrategyRule]:
     text = text.strip()
     if not text:
         return []
@@ -1636,15 +1718,15 @@ class BotState:
         self.loss_mult        = 2.0
 
         # -- rule-based strategy --
-        self.custom_rules: List[StrategyRule] = []
+        self.custom_rules: list[StrategyRule] = []
         self.custom_rules_text: str = ""
 
         # -- stop conditions --
-        self.max_profit      : Optional[float] = None
-        self.max_loss        : Optional[float] = None
-        self.max_bets        : Optional[int]   = None
-        self.max_wins        : Optional[int]   = None
-        self.stop_on_balance : Optional[float] = None
+        self.max_profit      : float | None = None
+        self.max_loss        : float | None = None
+        self.max_bets        : int | None   = None
+        self.max_wins        : int | None   = None
+        self.stop_on_balance : float | None = None
 
         # -- session info --
         self.session_id     = None
@@ -1706,7 +1788,7 @@ class BotState:
         self.purge_days    : int = 3
         self.db_write_mode : str = "async"
         self.events_enabled: bool = False
-        self.events_url    : Optional[str] = os.environ.get("STAKE_EVENTS_URL") or None
+        self.events_url    : str | None = os.environ.get("STAKE_EVENTS_URL") or None
 
         # -- profit history for sparkline --
         self.profit_history  = deque(maxlen=80)
@@ -1721,17 +1803,17 @@ class BotState:
         self.block = ("", "")   # (reason, the last_error text it was set with)
 
         # -- profit-based base bet increment --
-        self.profit_increment    : Optional[float] = None
-        self.profit_threshold    : Optional[float] = None
+        self.profit_increment    : float | None = None
+        self.profit_threshold    : float | None = None
         self.next_profit_milestone: float = 0.0
         # v1.15.0 -- run-wide increment: profit summed across sessions since
         # the run started (kept in RUN_PATH until `--run-reset`).
         self.profit_increment_scope = "session"
-        self.run_first_session: Optional[int] = None
-        self.run_since        : Optional[str] = None
+        self.run_first_session: int | None = None
+        self.run_since        : str | None = None
         self.run_bumps        = 0
         self.run_profit_done  = 0.0
-        self.run_base_origin: Optional[float] = None  # base the bumps were earned on
+        self.run_base_origin: float | None = None  # base the bumps were earned on
 
         # -- v1.10.0: WolfBet session behaviour (v2.16.0 .. v2.32.0) --
         self.streak_delay_loss: tuple = (0, 0.0)   # (N, sec): sleep after every N-loss streak
@@ -1746,12 +1828,12 @@ class BotState:
         self._last_profit_milestone: float = 0.0
         self.recurring        : bool  = False      # restart a new session after a safe stop
         self.recurring_delay  : float = 60.0
-        self.streak_reset_losses: Optional[int] = None  # stop+restart after N losses then a win
+        self.streak_reset_losses: int | None = None  # stop+restart after N losses then a win
         self.streak_reset_delay : float = 600.0
         self.last_broken_loss_streak: int = 0
         # pause between cycles: uptime freezes at the bet end
-        self.session_bet_ended_at    : Optional[float] = None
-        self.session_pause_started_at: Optional[float] = None
+        self.session_bet_ended_at    : float | None = None
+        self.session_pause_started_at: float | None = None
         self.session_pause_total     : float = 0.0
         self.run_started_at          : float = time.time()   # never reset across cycles
 
@@ -1762,11 +1844,11 @@ class BotState:
         self.lanes_count     = 1
         self.split_lanes     = 1          # enabled lanes on this lane's account (key + currency)
         self.key_ref         = "default"
-        self.proxy_ref       : Optional[str] = None
-        self.account_problem : Optional[str] = None
+        self.proxy_ref       : str | None = None
+        self.account_problem : str | None = None
         self.pending_restart : dict = {}   # saved restart-only changes: {key: [running, saved]}
         self.lane_split      = "none"     # see LANE_SPLIT_MODES
-        self.lane_share      : Optional[float] = None
+        self.lane_share      : float | None = None
         self.lane_run_profit = 0.0
         self.base_bet_disk   = None       # base_bet as saved in the config file
         self.base_bet_split  = None       # this lane's split base bet (None = no split)
@@ -1808,7 +1890,7 @@ def _compute_api_p99() -> float:
     return percentile(sorted(state._api_samples), 0.99)
 
 
-def _compute_on_target_pct() -> Optional[float]:
+def _compute_on_target_pct() -> float | None:
     """% of bets whose API time <= bet_delay; None when no delay / no samples."""
     if state.bet_delay <= 0 or state._api_ms_count == 0:
         return None
@@ -1873,8 +1955,7 @@ def _record_api_ms(dt_ms: float) -> None:
         state._api_ms_total += dt_ms
         state._api_ms_count += 1
         state._api_samples.append(dt_ms)
-        if dt_ms > state.peak_api_ms:
-            state.peak_api_ms = dt_ms
+        state.peak_api_ms = max(state.peak_api_ms, dt_ms)
         if state.bet_delay > 0 and dt_ms <= state.bet_delay * 1000:
             state._on_target_count += 1
 
@@ -2382,7 +2463,7 @@ def _set_block(reason: str, message: str) -> None:
     state.block = (reason, message)
 
 
-def _block_reason_now() -> Optional[str]:
+def _block_reason_now() -> str | None:
     reason, message = state.block
     return reason if reason and state.last_error == message else None
 
@@ -2424,7 +2505,7 @@ def _retry_after(headers) -> int:
         return 0
 
 
-def _api_post(url: str, payload: dict, base: str = None) -> Optional[dict]:
+def _api_post(url: str, payload: dict, base: str = None) -> dict | None:
     """Make a POST request via curl_cffi (with CF cookies if solved)."""
     r = _http.post(url, headers=_headers(base=base), json=payload, timeout=15)
     if r.status_code != 200:
@@ -2593,7 +2674,7 @@ def _cf_recover() -> bool:
     return True
 
 
-def api_place_bet(amount: float) -> Optional[dict]:
+def api_place_bet(amount: float) -> dict | None:
     """Place a bet on the current game via REST. Returns parsed result dict or None."""
     if 0 < amount < MIN_BET:
         amount = MIN_BET
@@ -2746,7 +2827,7 @@ def should_stop() -> tuple:
         return True, reason
     return False, ""
 
-def lane_equity_now() -> Optional[float]:
+def lane_equity_now() -> float | None:
     """Money this lane may still risk: share + its result so far. None = no split.
     Stake's bet reply carries no balance, so equity comes from lane profit."""
     return lane_equity(state.lane_share, state.lane_run_profit, state.profit)
@@ -2949,7 +3030,7 @@ def _apply_basebet_pct() -> bool:
     logger.info("BASEBET_PCT: base_bet -> %.8f", new_base)
     return True
 
-def _check_milestone(last_bet_state: str) -> Optional[str]:
+def _check_milestone(last_bet_state: str) -> str | None:
     """Milestone text when one is crossed on this bet, else None (WolfBet v2.16.0)."""
     if state.milestone_bets and state.total_bets % state.milestone_bets == 0:
         return f"{state.total_bets} bets"
@@ -3054,21 +3135,16 @@ def _record_bet_outcome(amount_used: float, payout: float, is_win: bool) -> tupl
         state.last_broken_loss_streak = broken
     if bet_state == "win":
         state.wins += 1
-        if raw_profit > state.highest_win:
-            state.highest_win = raw_profit
+        state.highest_win = max(state.highest_win, raw_profit)
         state.max_win_streak = max(state.max_win_streak, state.current_streak)
     else:
         state.losses += 1
-        if amount_used > state.biggest_loss:
-            state.biggest_loss = amount_used
+        state.biggest_loss = max(state.biggest_loss, amount_used)
         state.max_loss_streak = max(state.max_loss_streak, abs(state.current_streak))
 
-    if amount_used > state.highest_bet:
-        state.highest_bet = amount_used
-    if new_balance > state.highest_balance:
-        state.highest_balance = new_balance
-    if new_balance < state.lowest_balance:
-        state.lowest_balance = new_balance
+    state.highest_bet = max(state.highest_bet, amount_used)
+    state.highest_balance = max(state.highest_balance, new_balance)
+    state.lowest_balance = min(state.lowest_balance, new_balance)
 
     _check_profit_increment()
     return bet_state, raw_profit, new_balance
@@ -3199,10 +3275,8 @@ def betting_loop():
             min_key = int(now) // 60
             if sec_key != state._current_sec:
                 if state._current_sec > 0 and state._bets_this_sec > 0:
-                    if state._bets_this_sec > state.peak_bps:
-                        state.peak_bps = state._bets_this_sec
-                    if state._bets_this_sec < state.low_bps:
-                        state.low_bps = state._bets_this_sec
+                    state.peak_bps = max(state.peak_bps, state._bets_this_sec)
+                    state.low_bps = min(state.low_bps, state._bets_this_sec)
                 state._current_sec = sec_key
                 state._bets_this_sec = 1
             else:
@@ -3210,10 +3284,8 @@ def betting_loop():
 
             if min_key != state._current_min:
                 if state._current_min > 0 and state._bets_this_min > 0:
-                    if state._bets_this_min > state.peak_bpm:
-                        state.peak_bpm = state._bets_this_min
-                    if state._bets_this_min < state.low_bpm:
-                        state.low_bpm = state._bets_this_min
+                    state.peak_bpm = max(state.peak_bpm, state._bets_this_min)
+                    state.low_bpm = min(state.low_bpm, state._bets_this_min)
                 state._current_min = min_key
                 state._bets_this_min = 1
             else:
@@ -3314,7 +3386,7 @@ def _db_save_bet(result: dict, profit: float, balance: float, row: tuple = None)
 
 # -- Async bet writer (WolfBet v2.27.0): one batched commit off the hot path --
 _bet_write_queue: queue.Queue = queue.Queue(maxsize=1000)
-_bet_writer_thread: Optional[threading.Thread] = None
+_bet_writer_thread: threading.Thread | None = None
 _bet_writer_stop = threading.Event()
 _bet_writer_stats = {
     "queued": 0,
@@ -3394,8 +3466,7 @@ def _db_save_bet_async(result: dict, profit: float, balance: float):
         _bet_write_queue.put_nowait(row)
         _bet_writer_stats["queued"] += 1
         qs = _bet_write_queue.qsize()
-        if qs > _bet_writer_stats["queue_high_watermark"]:
-            _bet_writer_stats["queue_high_watermark"] = qs
+        _bet_writer_stats["queue_high_watermark"] = max(_bet_writer_stats["queue_high_watermark"], qs)
     except queue.Full:
         _bet_writer_stats["fallback_sync"] += 1
         _db_save_bet(result, profit, balance, row=row)
@@ -3436,7 +3507,7 @@ BET_EVENT_FIELDS = (
     "state", "profit", "balance_after", "session_profit", "total_bets", "current_streak",
     "api_ms",
 )
-_event_publisher: Optional[EventPublisher] = None
+_event_publisher: EventPublisher | None = None
 
 
 def _start_events() -> None:
@@ -3488,7 +3559,7 @@ _events_next_state = 0.0
 _events_last_paused = False
 
 
-def _events_tick(snapshot: Optional[dict] = None) -> None:
+def _events_tick(snapshot: dict | None = None) -> None:
     """Send the state snapshot every 2 s and pause/resume transitions, from the main loop."""
     global _events_next_state, _events_last_paused
     pub = _event_publisher
@@ -3679,7 +3750,7 @@ def _state_snapshot() -> dict:
         }
 
 
-def _save_state_file() -> Optional[dict]:
+def _save_state_file() -> dict | None:
     """Write live session state to JSON so --status can read it. Returns the dict written."""
     try:
         data = _state_snapshot()
@@ -4097,7 +4168,8 @@ def show_history():
 # ===========================================================
 def _getch() -> str:
     try:
-        import termios, tty
+        import termios
+        import tty
         fd  = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
         try:
@@ -4434,13 +4506,7 @@ def _edit_one_rule(old: StrategyRule):
             parts.append(("Mode",       mode_label))
             parts.append(("N value",    str(int(r.cond_value))))
             parts.append(("Event",      r.cond_trigger))
-        elif r.cond_type == "profit":
-            op_sym = dict(gte=">=", gt=">", lte="<=", lt="<").get(r.cond_mode, r.cond_mode)
-            parts.append(("Condition",  r.cond_type.title()))
-            parts.append(("Field",      r.cond_field))
-            parts.append(("Operator",   op_sym))
-            parts.append(("Value",      str(r.cond_value)))
-        elif r.cond_type == "bet":
+        elif r.cond_type == "profit" or r.cond_type == "bet":
             op_sym = dict(gte=">=", gt=">", lte="<=", lt="<").get(r.cond_mode, r.cond_mode)
             parts.append(("Condition",  r.cond_type.title()))
             parts.append(("Field",      r.cond_field))
@@ -5277,15 +5343,11 @@ def _print_summary():
     console.print(Rule("[bold cyan]Session Complete[/]"))
     console.print()
     if state._bets_this_sec > 0:
-        if state._bets_this_sec > state.peak_bps:
-            state.peak_bps = state._bets_this_sec
-        if state._bets_this_sec < state.low_bps:
-            state.low_bps = state._bets_this_sec
+        state.peak_bps = max(state.peak_bps, state._bets_this_sec)
+        state.low_bps = min(state.low_bps, state._bets_this_sec)
     if state._bets_this_min > 0:
-        if state._bets_this_min > state.peak_bpm:
-            state.peak_bpm = state._bets_this_min
-        if state._bets_this_min < state.low_bpm:
-            state.low_bpm = state._bets_this_min
+        state.peak_bpm = max(state.peak_bpm, state._bets_this_min)
+        state.low_bpm = min(state.low_bpm, state._bets_this_min)
 
     lo_bps = int(state.low_bps) if state.low_bps != float("inf") else 0
     lo_bpm = int(state.low_bpm) if state.low_bpm != float("inf") else 0
@@ -5317,7 +5379,7 @@ def _print_summary():
 # ===========================================================
 #  EXPORT + BACKTEST  (wolfbet v2.20.0 / v2.21.0)
 # ===========================================================
-def _read_session(session_id: int) -> Optional[dict]:
+def _read_session(session_id: int) -> dict | None:
     conn = _db_conn()
     conn.row_factory = sqlite3.Row
     try:
@@ -5507,7 +5569,7 @@ def _run_backtest(args) -> int:
     return 0
 
 
-def cmd_export(path: str, session_id: Optional[int] = None) -> int:
+def cmd_export(path: str, session_id: int | None = None) -> int:
     """--export: write one session (default: the latest) to PATH."""
     init_db()
     sid = session_id or _latest_session_id()
@@ -5755,7 +5817,7 @@ def cmd_session_bets(session_id: int, as_json: bool = False):
 
     loss_dist = dist["loss"]
     if loss_dist:
-        console.print(f"  [bold red]Loss Streaks[/]  (how many times each streak length occurred)")
+        console.print("  [bold red]Loss Streaks[/]  (how many times each streak length occurred)")
         t_loss = Table(box=box.SIMPLE, show_edge=False, padding=(0, 2))
         t_loss.add_column("Streak", style="bold red", justify="right")
         t_loss.add_column("Count", justify="right")
@@ -5774,7 +5836,7 @@ def cmd_session_bets(session_id: int, as_json: bool = False):
 
     win_dist = dist["win"]
     if win_dist:
-        console.print(f"  [bold green]Win Streaks[/]  (how many times each streak length occurred)")
+        console.print("  [bold green]Win Streaks[/]  (how many times each streak length occurred)")
         t_win = Table(box=box.SIMPLE, show_edge=False, padding=(0, 2))
         t_win.add_column("Streak", style="bold green", justify="right")
         t_win.add_column("Count", justify="right")
@@ -6122,7 +6184,8 @@ def cmd_monitor():
     def _monitor_keys():
         while _monitor_running[0]:
             try:
-                import termios as _t, tty as _tty
+                import termios as _t
+                import tty as _tty
                 fd = sys.stdin.fileno()
                 old = _t.tcgetattr(fd)
                 try:
@@ -6245,7 +6308,7 @@ class _CliError(Exception):
     an optional hint line and the exit code (None keeps 0), as WolfBet reports them."""
 
     def __init__(self, code: str, message: str, style: str = "yellow",
-                 hint: Optional[str] = None, exit_code: Optional[int] = None):
+                 hint: str | None = None, exit_code: int | None = None):
         super().__init__(message)
         self.code, self.message, self.style = code, message, style
         self.hint, self.exit_code = hint, exit_code
@@ -6390,7 +6453,7 @@ def cmd_lanes_status(as_json: bool = False):
                           f"[dim](stakectl restart {k})[/]")
 
 
-def _lane_code(lane: int, d: Optional[dict]) -> str:
+def _lane_code(lane: int, d: dict | None) -> str:
     """Which code a lane runs during an update: `new` (this installed version), `waiting for
     session end` (old code, a restart asked for), or `old`."""
     if d and d.get("code_version") == VERSION:
@@ -6404,7 +6467,7 @@ def _lane_code(lane: int, d: Optional[dict]) -> str:
     return "old"
 
 
-def _fmt_events_row(ev: Optional[dict]) -> str:
+def _fmt_events_row(ev: dict | None) -> str:
     """One-line Events summary for --status from the state file's events dict."""
     if not ev or not ev.get("enabled"):
         return "[dim]off[/]"
@@ -7527,7 +7590,7 @@ def _config_set_write(pairs: list, dry_run: bool = False, as_json: bool = False)
     return 0
 
 
-def _read_config_raw() -> Optional[dict]:
+def _read_config_raw() -> dict | None:
     try:
         with open(CONFIG_PATH) as f:
             data = json.load(f)
@@ -7860,67 +7923,116 @@ def _key_users(key_id: str, kind: str) -> list:
 
 def _read_secret(kind: str):
     """The secret from stdin, where it never shows in a process list: one line, or for an
-    account three (access token, lockdown token, cookie)."""
+    account three (access token, lockdown token, cookie), none of them empty."""
     if kind != "account":
         secret = sys.stdin.readline().rstrip("\r\n")
         check_secret(secret, kind)
         return secret
     fields = {f: sys.stdin.readline().rstrip("\r\n") for f in ACCOUNT_FIELDS}
+    for name, value in fields.items():
+        if not value:
+            raise ValueError(f"{name} is missing")
     check_account(fields, ACCOUNT_FIELDS)
     check_secret(fields["access_token"], "key")
     return fields
 
 
-def cmd_key(action: str, key_id: Optional[str] = None, label: Optional[str] = None,
-            kind: str = "account") -> int:
-    """List, add, rotate or delete vault entries. No secret is ever printed or logged."""
+def _key_row(info) -> dict:
+    """One vault entry as the dashboard's Keys page reads it; never the secret."""
+    return {"id": info.key_id, "label": info.label, "kind": info.kind, "last4": info.last4,
+            "owner_user_id": info.owner_user_id, "created_at": info.created_at,
+            "rotated_at": info.rotated_at, "used_by_lanes": _key_users(info.key_id, info.kind)}
+
+
+def _key_note(action: str, kind: str) -> str | None:
+    if kind == "telegram":
+        return "Restart the Telegram bot to use the new token."
+    if action == "rotate":
+        what = "proxy" if kind == "proxy" else "key"
+        return f"Lanes using this {what} pick up the new one when they restart."
+    return None
+
+
+def cmd_key(action: str, key_id: str | None = None, label: str | None = None,
+            kind: str = "account", owner: int | None = None, as_json: bool = False) -> int:
+    """List, add, rotate or delete vault entries, as Rich or as one JSON document.
+
+    No secret is ever printed or logged. A rotate names the entry's kind and keeps its owner.
+    """
     try:
         vault = Vault(VAULT_SERVICE)
         if action == "list":
+            infos = vault.keys()
+            if as_json:
+                _print_json({"keys": [_key_row(info) for info in infos]})
+                return 0
             t = Table(title="Vault keys", title_style="bold cyan", box=box.SIMPLE)
             for col in ("Id", "Kind", "Label", "Ends", "Lanes"):
                 t.add_column(col)
-            for info in vault.keys():
+            for info in infos:
                 lanes = ", ".join(str(k) for k in _key_users(info.key_id, info.kind)) or "-"
                 t.add_row(info.key_id, info.kind, escape(info.label), info.last4, lanes)
             console.print(t)
             return 0
         if not KEY_ID_RE.match(key_id or ""):
-            raise ValueError("key id must be 1-32 lowercase letters, digits, _ or -")
+            raise _CliError("invalid_argument",
+                            "key id must be 1-32 lowercase letters, digits, _ or -",
+                            style="red", exit_code=2)
         old = vault.info(key_id)
         if action == "put":
             if (kind == "telegram") != (key_id == TG_KEY_ID):
-                raise ValueError(f"The Telegram bot token is stored as {TG_KEY_ID}, and only there.")
+                raise _CliError("invalid_argument",
+                                f"The Telegram bot token is stored as {TG_KEY_ID}, and only there.",
+                                style="red", exit_code=2)
             if old is not None:
-                raise ValueError(f"A key named {key_id} already exists.")
+                raise _CliError("key_exists", f"A key named {key_id} already exists.",
+                                style="red", exit_code=2)
         elif old is None:
-            raise ValueError(f"No key named {key_id}.")
+            raise _CliError("key_unknown", f"No key named {key_id}.", style="red", exit_code=2)
         if action == "delete":
             users = _key_users(key_id, old.kind)
             if users:
-                raise ValueError(f"This key is used by lane {', '.join(str(k) for k in users)}. "
-                                 "Move the lanes to another key first.")
+                raise _CliError("key_in_use",
+                                f"This key is used by lane {', '.join(str(k) for k in users)}. "
+                                "Move the lanes to another key first.", style="red", exit_code=2)
             vault.delete(key_id)
             logger.info("Vault key %s deleted", key_id)
-            console.print(f"Key {key_id} deleted.")
+            if as_json:
+                _print_json({"deleted": key_id})
+            else:
+                console.print(f"Key {key_id} deleted.")
             return 0
         if old is not None and kind != old.kind:
-            raise ValueError(f"{key_id} holds a {old.kind}: rotate it with --kind {old.kind}.")
-        secret = _read_secret(kind)
+            raise _CliError("invalid_argument",
+                            f"{key_id} holds a {old.kind}: rotate it with --kind {old.kind}.",
+                            style="red", exit_code=2)
+        try:
+            secret = _read_secret(kind)
+        except ValueError as e:
+            raise _CliError("invalid_secret", str(e), style="red", exit_code=2) from None
         label = label or (old.label if old else key_id)
+        owner = old.owner_user_id if old else owner
         if kind == "account":
-            info = vault.put_account(key_id, secret, label, primary="access_token")
+            info = vault.put_account(key_id, secret, label, primary="access_token",
+                                     owner_user_id=owner)
         else:
-            info = vault.put(key_id, secret, label, kind=kind)
+            info = vault.put(key_id, secret, label, owner, kind=kind)
+    except _CliError as e:
+        _cli_report(e, as_json)
+        return e.exit_code or 0
     except ValueError as e:
-        console.print(f"[red]{escape(str(e))}[/]")
+        _cli_report(_CliError("invalid_argument", str(e), style="red", exit_code=2), as_json)
         return 2
     except (VaultError, OSError) as e:
         logger.warning("Key vault unavailable: %s", e)
-        console.print("[red]The key vault can't be used on this host.[/]")
+        _cli_report(_CliError("vault_unavailable", "The key vault can't be used on this host.",
+                              style="red", exit_code=1), as_json)
         return 1
+    logger.info("Vault key %s %s", key_id, "added" if action == "put" else "rotated")
+    if as_json:
+        _print_json({"key": _key_row(info), "note": _key_note(action, kind)})
+        return 0
     done = "added" if action == "put" else "rotated"
-    logger.info("Vault key %s %s", key_id, done)
     console.print(f"Key {key_id} {done} (ends {info.last4}).")
     if kind == "telegram":
         console.print("Restart the Telegram bot to use it: stakectl tg restart")
@@ -8322,11 +8434,13 @@ def main():
                         help="With --config-set: validate and show the changes, save nothing")
     parser.add_argument("--json", action="store_true",
                         help="With --status, --config-show, --stats, --analytics, --last-bets, "
-                             "--session-bets, --lanes-status, --config-schema or --config-set "
-                             "--dry-run: print one JSON document to stdout")
+                             "--session-bets, --lanes-status, --config-schema, --config-set "
+                             "--dry-run or a --key-* command: print one JSON document to stdout")
     parser.add_argument("--before", type=int, metavar="ID",
                         help="With --stats --json: only sessions older than #ID (page back)")
     parser.add_argument("--key-label", metavar="LABEL", help="With --key-put: a label (default: the id)")
+    parser.add_argument("--key-owner", type=int, metavar="USER", default=None,
+                        help="With --key-put: the dashboard user who owns the key")
     parser.add_argument("--key-kind", choices=("account", "proxy", "telegram"), default="account",
                         help="With --key-put: what the entry holds (default: account)")
     parser.add_argument("--lane-from", type=int, metavar="K", default=None,
@@ -8363,11 +8477,11 @@ def main():
         sys.exit(2)
     json_reads = (args.status, args.config_show, args.stats, args.analytics, args.last_bets,
                   args.session_bets is not None, args.lanes_status, args.config_schema,
-                  args.dry_run)
+                  args.dry_run, args.key_list, args.key_put, args.key_rotate, args.key_delete)
     if args.json and not any(json_reads):
         sys.stderr.write("--json works with --status, --config-show, --stats, --analytics, "
-                         "--last-bets, --session-bets, --lanes-status, --config-schema and "
-                         "--config-set --dry-run\n")
+                         "--last-bets, --session-bets, --lanes-status, --config-schema, "
+                         "--config-set --dry-run and the --key-* commands\n")
         sys.exit(2)
     if args.before is not None and not (args.stats and args.json):
         sys.stderr.write("--before works with --stats --json\n")
@@ -8475,12 +8589,16 @@ def main():
             console.print("[red]Usage: --lane-drain K restart|remove|cancel[/]")
             sys.exit(2)
         sys.exit(cmd_lane_drain(int(k), action))
+    if args.key_owner is not None and args.key_put is None:
+        sys.stderr.write("--key-owner works with --key-put only\n")
+        sys.exit(2)
     if args.key_list:
-        sys.exit(cmd_key("list"))
+        sys.exit(cmd_key("list", as_json=args.json))
     for action, key_id in (("put", args.key_put), ("rotate", args.key_rotate),
                            ("delete", args.key_delete)):
         if key_id is not None:
-            sys.exit(cmd_key(action, key_id, args.key_label, args.key_kind))
+            sys.exit(cmd_key(action, key_id, args.key_label, args.key_kind, args.key_owner,
+                             as_json=args.json))
 
     if args.setup_only:
         init_db()
@@ -8621,9 +8739,9 @@ def main():
     # -- DAEMON MODE --
     if args.daemon:
         console.print(f"[bold green]Daemon started[/]  PID={os.getpid()}  Session #{state.session_id}  Game: {state.game}")
-        console.print(f"[dim]  Check status:  python3 stake.py --status[/]")
-        console.print(f"[dim]  Stop:          python3 stake.py --stop[/]")
-        console.print(f"[dim]  Logs:          tail -f ~/.stake_logs/stake.log[/]")
+        console.print("[dim]  Check status:  python3 stake.py --status[/]")
+        console.print("[dim]  Stop:          python3 stake.py --stop[/]")
+        console.print("[dim]  Logs:          tail -f ~/.stake_logs/stake.log[/]")
         try:
             while state.running:
                 time.sleep(2)
