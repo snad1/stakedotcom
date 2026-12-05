@@ -11,7 +11,7 @@ import stake as st
 
 from .fakes import SyncSession
 from .test_cf_recovery import KASADA_PAGE, _use
-from .test_cli_json_documents import COOKIE, LOCKDOWN, TOKEN, _CONFIG
+from .test_cli_json_documents import _CONFIG, COOKIE, LOCKDOWN, TOKEN
 
 ACCOUNT_SECRETS = (TOKEN, LOCKDOWN, COOKIE, "SECRET9876", "LOCKSECRET",
                    "COOKIESECRET", TOKEN[:8])
@@ -60,6 +60,99 @@ def test_the_next_good_bet_or_another_error_clears_the_reason(fake_casino, cli_s
 def test_a_lane_never_blocked_has_no_reason(cli_state):
     cli_state()
     assert st._state_snapshot()["block_reason"] is None
+
+
+# -- FlareSolverr and start-up blocks --
+@pytest.fixture
+def solver_chain(monkeypatch):
+    """A Cloudflare chain that ends in 403 at every pass; FlareSolverr's health is set per test."""
+    monkeypatch.setattr(st, "_cf_cache_load", lambda: False)
+    monkeypatch.setattr(st, "_HAS_CFFI", False)
+    monkeypatch.setattr(st, "_playwright_available", lambda: False)
+    monkeypatch.setattr(st, "_solve_cloudflare", lambda site: False)
+    monkeypatch.setattr(st, "_solve_cf_nodriver", lambda site: False)
+
+    def run(flaresolverr_up: bool):
+        monkeypatch.setattr(st, "_flaresolverr_available", lambda: flaresolverr_up)
+        return st._cf_reauth(lambda: (None, "HTTP 403 from x: (empty)"), "HTTP 403 from x")
+    return run
+
+
+@pytest.mark.parametrize("up, reason", [(False, "flaresolverr"), (True, "cloudflare")])
+def test_a_failed_reauth_blames_flaresolverr_only_when_it_did_not_answer(
+        solver_chain, cli_state, monkeypatch, up, reason):
+    cli_state()
+    assert solver_chain(up)[0] is None
+    monkeypatch.setattr(st, "api_test_connection",
+                        lambda: (_ for _ in ()).throw(ConnectionError("still blocked")))
+    assert st._cf_recover() is False
+    snap = st._state_snapshot()
+    assert (snap["block_reason"], snap["last_error"]) == (reason, st.REAUTH_FAILED[reason])
+
+
+def test_a_later_reauth_with_flaresolverr_answering_clears_the_blame(solver_chain):
+    solver_chain(False)
+    assert st._reauth_block() == "flaresolverr"
+    solver_chain(True)
+    assert st._reauth_block() == "cloudflare"
+
+
+def _status_after_exit(capsys) -> tuple[bool, dict]:
+    capsys.readouterr()
+    st.cmd_status(as_json=True)
+    doc = json.loads(capsys.readouterr().out)
+    return doc["running"], doc["state"]
+
+
+def test_a_refused_login_is_left_in_the_state_file_with_the_last_numbers(cli_state, capsys):
+    cli_state()
+    st.state.total_bets = 42
+    st._save_state_file()
+    with pytest.raises(SystemExit) as exit_:
+        st._connect_failed(Exception(f"Auth check: {st.LOGIN_REFUSED} by https://x/_api/graphql"))
+    assert exit_.value.code == st.EXIT_LOGIN_REFUSED
+    running, state = _status_after_exit(capsys)
+    assert running is False
+    assert (state["block_reason"], state["last_error"], state["total_bets"], state["pid"]) == (
+        "login", "Stake refused the login", 42, None)
+
+
+@pytest.mark.parametrize("error, reason", [
+    (ConnectionError(st.BLOCK_MESSAGES["kasada"]), "kasada"),
+    (ConnectionError(st.BLOCK_MESSAGES["worker_key"]), "worker_key"),
+    (Exception("Cloudflare hard-banned this server's IP."), "cloudflare"),
+])
+def test_a_start_up_block_without_a_state_file_writes_a_private_one(
+        cli_state, capsys, error, reason):
+    cli_state()
+    if os.path.exists(st.STATE_PATH):
+        os.unlink(st.STATE_PATH)
+    with pytest.raises(SystemExit) as exit_:
+        st._connect_failed(error)
+    assert exit_.value.code == 1
+    assert os.stat(st.STATE_PATH).st_mode & 0o777 == 0o600
+    running, state = _status_after_exit(capsys)
+    assert running is False
+    assert (state["block_reason"], state["session_id"], state["lane"]) == (
+        reason, None, st.state.lane)
+
+
+def test_a_start_up_failure_that_is_no_block_leaves_the_state_file_alone(cli_state):
+    cli_state()
+    st._save_state_file()
+    before = open(st.STATE_PATH).read()
+    with pytest.raises(SystemExit):
+        st._connect_failed(Exception("All API domains failed"))
+    assert open(st.STATE_PATH).read() == before
+
+
+def test_the_start_up_record_holds_no_reply_body_or_login(saved_login, cli_state):
+    cli_state()
+    with pytest.raises(SystemExit):
+        st._connect_failed(Exception(f"HTTP 401 from https://x: {TOKEN} {COOKIE}"))
+    text = open(st.STATE_PATH).read()
+    _no_login_in(text)
+    assert "https://x" not in text
 
 
 # -- cf_expires_at --
