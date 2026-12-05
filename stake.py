@@ -190,6 +190,7 @@ CF_CACHE_TTL  = 1800  # 30 minutes -- cf_clearance typically lasts ~30min
 _cf_cookie_str = ""   # Cloudflare cookies from FlareSolverr
 _cf_user_agent = ""   # User-Agent that solved the challenge
 _cf_cookie_at = 0.0   # when the cookies in use were solved (0 = none)
+_flaresolverr_missed = False  # the last re-auth needed FlareSolverr and it did not answer
 
 def _cf_cache_path() -> str:
     """The cookie cache of the IP this lane reaches Stake from: cf_clearance is bound to the IP,
@@ -633,7 +634,7 @@ PRESET_PATH  = os.path.expanduser("~/.stake_presets.json")
 DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_autobot.drain"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.26.0"
+VERSION      = "1.27.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -2472,6 +2473,16 @@ BLOCK_MESSAGES = {
     "kasada": "Blocked by Kasada: change the IP or proxy",
     "worker_key": "The Worker refused the proxy key (STAKE_PROXY_KEY)",
 }
+REAUTH_FAILED = {
+    "cloudflare": "Cloudflare re-auth failed -- backing off",
+    "flaresolverr": "Cloudflare re-auth failed: FlareSolverr is not answering",
+}
+
+
+def _reauth_block() -> str:
+    """Who to blame for a failed Cloudflare re-auth: FlareSolverr when the chain needed it
+    and it did not answer, else Cloudflare itself."""
+    return "flaresolverr" if _flaresolverr_missed else "cloudflare"
 
 
 class StakeHTTPError(ConnectionError):
@@ -2519,6 +2530,8 @@ def _cf_reauth(try_all_bases, err):
     """Cloudflare passes 2-6 of api_test_connection (cache, TLS profiles,
     FlareSolverr, Playwright, nodriver), unchanged. Returns (base, None) on
     success or (None, last error). The caller holds _cf_reauth_lock."""
+    global _flaresolverr_missed
+    _flaresolverr_missed = False
     _try_all_bases = try_all_bases
     # Pass 2: cached CF cookies
     if "403" in str(err) and _cf_cache_load():
@@ -2542,7 +2555,9 @@ def _cf_reauth(try_all_bases, err):
             err = err3
 
     # Pass 4: FlareSolverr / Byparr
-    if "403" in str(err) and _flaresolverr_available():
+    if "403" in str(err):
+        _flaresolverr_missed = not _flaresolverr_available()
+    if "403" in str(err) and not _flaresolverr_missed:
         for domain_base in API_BASES:
             site = domain_base.split("/_api")[0]
             console.print(f"  [yellow]Solving Cloudflare via FlareSolverr for {site}...[/yellow]")
@@ -2667,8 +2682,9 @@ def _cf_recover() -> bool:
         api_test_connection()
     except Exception as e:
         logger.warning("cloudflare re-auth failed: %s", str(e).splitlines()[0][:200])
+        reason = _reauth_block()
         with state.lock:
-            _set_block("cloudflare", "Cloudflare re-auth failed -- backing off")
+            _set_block(reason, REAUTH_FAILED[reason])
         return False
     logger.info("cloudflare re-auth ok")
     return True
@@ -8351,10 +8367,56 @@ def _load_and_connect(proxy: str = None):
         _connect_failed(e)
 
 
+LOGIN_REFUSED_MESSAGE = "Stake refused the login"
+
+
+def _record_exit_block(reason: str, message: str) -> None:
+    """Leave why this lane could not start in its state file, for --status and the dashboard.
+    The last session's numbers stay; the daemon is marked not running; the next good start
+    overwrites the file. Only fixed messages are written, never a reply body."""
+    try:
+        with open(STATE_PATH) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data.setdefault("lane", state.lane)
+    data.setdefault("session_id", None)
+    data.update(pid=None, running=False, status=message, last_error=message,
+                block_reason=reason, updated_at=datetime.now().isoformat())
+    tmp = f"{STATE_PATH}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, STATE_PATH)
+    except OSError as e:
+        logger.warning("could not record the start-up block: %s", e)
+
+
+def _start_block(error: Exception) -> tuple[str, str] | None:
+    """The block reason and its fixed message for a failed start-up connection, or None."""
+    text = str(error)
+    if "HTTP 401" in text or LOGIN_REFUSED in text:
+        return "login", LOGIN_REFUSED_MESSAGE
+    for reason, message in BLOCK_MESSAGES.items():
+        if text == message:
+            return reason, message
+    if "403" in text or "Cloudflare hard-banned" in text:
+        reason = _reauth_block()
+        return reason, REAUTH_FAILED[reason]
+    return None
+
+
 def _connect_failed(error: Exception) -> None:
     """Report a failed start-up connection and exit: 78 when Stake refuses the login, else 1.
-    A 403 is Cloudflare on Stake, not a refused login, so it exits 1 and systemd retries."""
-    if "HTTP 401" in str(error) or LOGIN_REFUSED in str(error):
+    A 403 is Cloudflare on Stake, not a refused login, so it exits 1 and systemd retries.
+    A known block is left in the lane's state file first."""
+    block = _start_block(error)
+    if block is not None:
+        _record_exit_block(*block)
+    if block is not None and block[0] == "login":
         ref = escape(state.key_ref)
         console.print(f"[red]Stake refused the login for {ref}. Rotate it (stakectl key rotate "
                       f"{ref} --kind account) and start the lane again.[/]")

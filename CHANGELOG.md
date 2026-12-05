@@ -1,5 +1,10 @@
 # Changelog
 
+## CLI v1.27.0 - say why a lane is blocked (2026-12-05)
+
+- `block_reason` gains `flaresolverr`: a Cloudflare re-auth failed after FlareSolverr did not answer on `FLARESOLVERR_URL`. The last error reads "Cloudflare re-auth failed: FlareSolverr is not answering". A re-auth that never needed FlareSolverr, or found it answering, still says `cloudflare`. FlareSolverr is only checked inside the re-auth chain, as before; nothing new runs per bet.
+- A lane that can't start now leaves the reason in its state file before it exits: `login` when Stake refuses the login (exit 78), and `kasada`, `worker_key`, `flaresolverr` or `cloudflare` for a start-up 403 (exit 1). The file keeps the last session's numbers, is marked not running, holds only fixed messages (never a reply body or the login) and stays mode 0600. The next good start overwrites it. `--status` and `--status --json` show it.
+
 ## CLI v1.26.0 - vault keys as JSON for the dashboard (2026-12-04)
 
 - `--json` now works with `--key-list`, `--key-put`, `--key-rotate` and `--key-delete`: `{"keys":[...]}`, `{"key":{...},"note":...}` and `{"deleted":ID}` in goated's shapes (id, label, kind, last 4, owner, added, rotated, lanes using it). Refusals are `{"v":1,"error":{"code","message"}}` with `key_exists`, `key_unknown`, `key_in_use`, `invalid_secret` or `invalid_argument` (exit 2) and `vault_unavailable` (exit 1). No secret is ever printed or logged.

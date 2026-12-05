@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "stake-cli-status-v1.json",
   "title": "stake.py --status --json",
-  "description": "This lane's live state and whether its daemon pid is alive; Stake's state file names the target multiplier_target, adds the dice target and condition, and says who blocks the lane: block_reason is cloudflare, kasada or worker_key while that block is the lane's last error, else null; cf_expires_at is when the Cloudflare cookies the lane uses stop being reused (local ISO time), null without cookies. A lane that never ran has no state file: state is null and running false.",
+  "description": "This lane's live state and whether its daemon pid is alive; Stake's state file names the target multiplier_target, adds the dice target and condition, and says who blocks the lane: block_reason is cloudflare, kasada, worker_key or flaresolverr (a Cloudflare re-auth failed and FlareSolverr did not answer) while that block is the lane's last error, or login when the last start ended on a refused login (the daemon is then not running), else null; cf_expires_at is when the Cloudflare cookies the lane uses stop being reused (local ISO time), null without cookies. A lane that never ran has no state file: state is null and running false.",
   "oneOf": [
     {
       "$ref": "#/$defs/ok"
@@ -77,6 +77,8 @@
                 "cloudflare",
                 "kasada",
                 "worker_key",
+                "flaresolverr",
+                "login",
                 null
               ]
             },
