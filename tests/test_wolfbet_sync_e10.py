@@ -189,9 +189,7 @@ def test_config_set_scope_stored_and_validated(capsys):
     st.save_config()
     st.cmd_config_set(["piscope=run"])
     assert json.load(open(st.CONFIG_PATH))["profit_increment_scope"] == "run"
-    with pytest.raises(SystemExit) as e:
-        st.cmd_config_set(["profit_increment_scope=forever"])
-    assert e.value.code == 2
+    assert st.cmd_config_set(["profit_increment_scope=forever"]) == 2
 
 
 @pytest.mark.parametrize("key,val", [("profit_increment", "0.0"), ("profit_increment", "-1"),

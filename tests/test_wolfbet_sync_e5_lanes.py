@@ -59,12 +59,8 @@ def _write_lanes(path, **lanes):
 
 
 def _config_set(pairs) -> int:
-    """stake's cmd_config_set exits on errors; return the exit code (0 = ok)."""
-    try:
-        st.cmd_config_set(pairs)
-    except SystemExit as e:
-        return e.code
-    return 0
+    """config-set's exit code (0 = saved)."""
+    return st.cmd_config_set(pairs)
 
 
 def _fresh_load(lane=1):
@@ -114,7 +110,7 @@ def test_status_with_lane_reads_lane_state_file(monkeypatch, capsys):
     lane_state = st.lane_path(st.STATE_PATH, 2)
     Path(lane_state).write_text(json.dumps({"pid": 999999, "session_id": 77}))
     seen = []
-    monkeypatch.setattr(st, "cmd_status", lambda: seen.append(st.STATE_PATH))
+    monkeypatch.setattr(st, "cmd_status", lambda **k: seen.append(st.STATE_PATH))
     monkeypatch.setattr(sys, "argv", ["stake.py", "--status", "--lane", "2"])
     st.main()
     assert seen == [lane_state]

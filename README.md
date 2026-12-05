@@ -279,6 +279,10 @@ python3 stake.py --session-bets N  # Full stats + streak distribution for sessio
 python3 stake.py --version              # Print the version
 python3 stake.py --analytics            # Aggregates: by game, strategy, lane, top 5 best / worst (--since / --until / --lane K)
 python3 stake.py --config-show          # Print the saved config (secrets masked)
+python3 stake.py --config-show --json   # The same as one JSON document; the login only by vault id and label
+python3 stake.py --status --json        # This lane's state file, with block_reason and cf_expires_at
+python3 stake.py --config-schema        # Every key --config-set accepts, as JSON
+python3 stake.py --dry-run --json --config-set maxloss=5   # Validate and show the change, save nothing
 python3 stake.py --config-set maxloss=5 delay=0  # Edit saved config; a running daemon reloads live keys (SIGHUP)
 python3 stake.py --config-set piscope=run pi=0.0001 pt=0.001  # Run-wide profit increment (piscope=session keeps it per session)
 python3 stake.py --benchmark 20         # Time N read-only probe requests (no bets)
@@ -328,6 +332,7 @@ stakectl restart --rolling        # Restart every running lane at its own sessio
 stakectl update --critical     # Update and restart every lane now (plain update rolls each lane at its session end)
 stakectl key add friend-a      # A friend's login (access token, lockdown token, cookie) at hidden prompts, kept in the host vault
 stakectl key list | rotate ID | delete ID   # Vault logins, proxies (--kind proxy) and the Telegram token (--kind telegram)
+python3 stake.py --key-list --json   # The vault keys as one JSON document for the dashboard (no secrets)
 stakectl config-set lane3.key_ref=friend-a lane3.currency=trx lane3.proxy=socks5://10.0.0.9:1080  # Lane 3 on a friend's account and IP; only lane 3 restarts
 stakectl diagnose           # Bottleneck analysis of the running session
 stakectl benchmark [N] [--lanes M]  # Time N probe requests
