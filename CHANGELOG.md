@@ -1,5 +1,11 @@
 # Changelog
 
+## CLI v1.28.0 - the lockdown token is optional (2026-12-05)
+
+- Stake's site no longer sends `x-lockdown-token`, so a login may leave it empty. `--key-put` and `--key-rotate` accept an empty lockdown line; an empty access token or cookie is still refused with `<field> is missing`.
+- A login without a lockdown token sends no `x-lockdown-token` header. A login with one sends it as before.
+- The wizard and `stakectl key add` (stakectl 2.10) say the lockdown token is optional; press Enter to skip it.
+
 ## CLI v1.27.0 - say why a lane is blocked (2026-12-05)
 
 - `block_reason` gains `flaresolverr`: a Cloudflare re-auth failed after FlareSolverr did not answer on `FLARESOLVERR_URL`. The last error reads "Cloudflare re-auth failed: FlareSolverr is not answering". A re-auth that never needed FlareSolverr, or found it answering, still says `cloudflare`. FlareSolverr is only checked inside the re-auth chain, as before; nothing new runs per bet.

@@ -22,7 +22,7 @@ DB="$HOME/.stake_autobot.db"
 SCRIPT_NAME="stakectl"
 # Grep-parsed by update / refresh / doctor to spot an installed copy older
 # than the repo copy: keep the format `STAKECTL_VERSION=X.Y`.
-STAKECTL_VERSION=2.9
+STAKECTL_VERSION=2.10
 
 usage() {
     echo ""
@@ -445,7 +445,7 @@ cmd_key() {
             case "$kind" in
                 account)
                     secret="$(read_secret "Paste the x-access-token for $id (hidden)")"$'\n'
-                    secret+="$(read_secret "Paste the x-lockdown-token for $id (hidden)")"$'\n'
+                    secret+="$(read_secret "Paste the x-lockdown-token for $id (hidden, Enter if none)")"$'\n'
                     secret+="$(read_secret "Paste the whole cookie header for $id (hidden)")" ;;
                 proxy) secret=$(read_secret "Paste the proxy URL for $id (hidden)") ;;
                 telegram) secret=$(read_secret "Paste the Telegram bot token (hidden)") ;;

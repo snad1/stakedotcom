@@ -634,7 +634,7 @@ PRESET_PATH  = os.path.expanduser("~/.stake_presets.json")
 DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_autobot.drain"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.27.0"
+VERSION      = "1.28.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -705,6 +705,8 @@ VAULT_SERVICE = "stake"
 VAULT_KEY_ID = "default"
 TG_KEY_ID = "telegram"
 ACCOUNT_FIELDS = ("access_token", "lockdown_token", "cookie")
+# Stake's site no longer sends x-lockdown-token, so a login may come without one.
+OPTIONAL_ACCOUNT_FIELDS = frozenset({"lockdown_token"})
 
 _log_tag = ""
 
@@ -2401,12 +2403,13 @@ def _headers(base: str = None) -> dict:
         "Content-Type":     "application/json",
         "Accept":           "*/*",
         "x-access-token":   state.access_token,
-        "x-lockdown-token": state.lockdown_token,
         "x-language":       "en",
         "Origin":           b,
         "Referer":          b + f"/casino/games/{state.game}",
         "User-Agent":       ua,
     }
+    if state.lockdown_token:
+        h["x-lockdown-token"] = state.lockdown_token
     proxy_key = os.environ.get("STAKE_PROXY_KEY")
     if proxy_key:
         h["X-Proxy-Key"] = proxy_key
@@ -4711,7 +4714,7 @@ def setup_wizard():
         console.print(Rule("[bold cyan]Step 1 / 8 -- Authentication[/]"))
         console.print("  [dim]You need 3 things from browser DevTools (Network tab):[/]")
         console.print("    [yellow]1.[/] x-access-token  [dim](request header)[/]")
-        console.print("    [yellow]2.[/] x-lockdown-token  [dim](request header)[/]")
+        console.print("    [yellow]2.[/] x-lockdown-token  [dim](request header; optional, press Enter if your browser sends none)[/]")
         console.print("    [yellow]3.[/] Cookie  [dim](full cookie string -- needed for Cloudflare)[/]")
         console.print()
         console.print("  [dim]Tip: In DevTools > Network, click any request to stake.com,[/]")
@@ -4738,7 +4741,7 @@ def setup_wizard():
                 state.access_token = v
                 saved_token = v
 
-                v = _ask("Paste your x-lockdown-token")
+                v = _ask("Paste your x-lockdown-token (Enter to skip)")
                 if v is _BACK:
                     return False
                 state.lockdown_token = v
@@ -4759,7 +4762,7 @@ def setup_wizard():
             state.access_token = v
             saved_token = v
 
-            v = _ask("Paste your x-lockdown-token")
+            v = _ask("Paste your x-lockdown-token (Enter to skip)")
             if v is _BACK:
                 return False
             state.lockdown_token = v
@@ -7939,14 +7942,14 @@ def _key_users(key_id: str, kind: str) -> list:
 
 def _read_secret(kind: str):
     """The secret from stdin, where it never shows in a process list: one line, or for an
-    account three (access token, lockdown token, cookie), none of them empty."""
+    account three (access token, lockdown token, cookie); only the lockdown token may be empty."""
     if kind != "account":
         secret = sys.stdin.readline().rstrip("\r\n")
         check_secret(secret, kind)
         return secret
     fields = {f: sys.stdin.readline().rstrip("\r\n") for f in ACCOUNT_FIELDS}
     for name, value in fields.items():
-        if not value:
+        if not value and name not in OPTIONAL_ACCOUNT_FIELDS:
             raise ValueError(f"{name} is missing")
     check_account(fields, ACCOUNT_FIELDS)
     check_secret(fields["access_token"], "key")
@@ -8477,7 +8480,7 @@ def main():
     group.add_argument("--key-list", action="store_true", help="List the vault keys (no secrets)")
     group.add_argument("--key-put", metavar="ID",
                        help="Add vault entry ID; the secret is read from stdin (an account: "
-                            "access token, lockdown token and cookie, one per line)")
+                            "access token, lockdown token (may be empty) and cookie, one per line)")
     group.add_argument("--key-rotate", metavar="ID", help="Replace vault entry ID; the secret is read from stdin")
     group.add_argument("--key-delete", metavar="ID", help="Delete vault entry ID (refused while a lane uses it)")
     # Modifiers, not commands: they combine WITH --stats / --analytics, so they
