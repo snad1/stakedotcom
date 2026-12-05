@@ -31,10 +31,11 @@ os.environ["STAKE_TG_DATA"] = os.path.join(_SANDBOX_HOME, "tg")
 os.environ["FLARESOLVERR_URL"] = "http://127.0.0.1:9/v1"
 os.environ.pop("STAKE_API_BASE", None)
 
-import stake as st  # noqa: E402
-from tg import engine as tg_engine, database as tg_database  # noqa: E402
+import stake as st
+from tg import database as tg_database
+from tg import engine as tg_engine
 
-from .fakes import FakeCasino  # noqa: E402
+from .fakes import FakeCasino
 
 _real_async_sleep = asyncio.sleep
 
@@ -53,6 +54,7 @@ def _sandbox(tmp_path, monkeypatch, sleeps):
     monkeypatch.setattr(tg_database, "DATA_DIR", str(tmp_path / "tg"))
     monkeypatch.setattr(st, "state", st.BotState())
     monkeypatch.setattr(st, "_log_tag", st._log_tag)
+    monkeypatch.setattr(st, "_flaresolverr_missed", False)
     monkeypatch.setenv("CASINO_VAULT_DIR", str(tmp_path / "vault"))
     monkeypatch.setenv("CASINO_VAULT_KEY_FILE", str(tmp_path / "agent" / "vault.key"))
     monkeypatch.setenv("CASINO_VAULT_DIR", str(tmp_path / "vault"))
