@@ -1,6 +1,6 @@
 """Vault keys as JSON: --key-list, --key-put, --key-rotate and --key-delete in goated's documents
 for the dashboard's Keys page. A Stake login is one `account` entry read from three stdin lines,
-none of them empty; no secret is ever printed or logged.
+only the lockdown token may be empty; no secret is ever printed or logged.
 
 Reference: goated/tests/test_cli_json_keys.py and casino-dashboard/backend/app/api/keys.py KeyOut.
 """
@@ -97,12 +97,28 @@ def test_a_delete_answers_with_the_id(env, monkeypatch, capsys):
     assert _doc(capsys) == {"v": 1, "deleted": "spare"}
 
 
-@pytest.mark.parametrize("field", go.ACCOUNT_FIELDS)
+@pytest.mark.parametrize("field", [f for f in go.ACCOUNT_FIELDS
+                                   if f not in go.OPTIONAL_ACCOUNT_FIELDS])
 def test_an_empty_login_field_is_refused_and_nothing_is_saved(env, monkeypatch, capsys, field):
     _stdin(monkeypatch, *{**FRIEND, field: ""}.values())
     assert go.cmd_key("put", "friend-a", "Friend A", as_json=True) == 2
     assert _doc(capsys)["error"] == {"code": "invalid_secret", "message": f"{field} is missing"}
     assert _vault().info("friend-a") is None
+
+
+def test_a_login_without_a_lockdown_token_is_saved(env, monkeypatch, capsys):
+    _stdin(monkeypatch, *{**FRIEND, "lockdown_token": ""}.values())
+    assert go.cmd_key("put", "friend-b", "Friend B", as_json=True) == 0
+    assert _doc(capsys)["key"]["kind"] == "account"
+    assert _vault().info("friend-b").kind == "account"
+
+
+@pytest.mark.parametrize("lockdown", ["", "lockdown-tok"])
+def test_the_lockdown_header_is_sent_only_with_a_token(monkeypatch, lockdown):
+    monkeypatch.setattr(go.state, "lockdown_token", lockdown)
+    headers = go._headers()
+    assert headers.get("x-lockdown-token") == (lockdown or None)
+    assert "x-access-token" in headers
 
 
 @pytest.mark.parametrize(("call", "code"), [
