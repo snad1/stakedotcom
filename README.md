@@ -337,8 +337,8 @@ stakectl config-set lane3.key_ref=friend-a lane3.currency=trx lane3.proxy=socks5
 stakectl diagnose           # Bottleneck analysis of the running session
 stakectl benchmark [N] [--lanes M]  # Time N probe requests
 stakectl doctor [--fix] [--yes]  # Health check; --fix applies safe fixes
-stakectl start-all          # Start CLI Bot + Telegram Bot + Web Admin
-stakectl stop-all           # Stop  CLI Bot + Telegram Bot + Web Admin
+stakectl start-all          # Start CLI Bot + Telegram Bot
+stakectl stop-all           # Stop  CLI Bot + Telegram Bot
 stakectl status-all         # Show status of all three services
 stakectl config-set KEY=VALUE ...  # Change saved keys; a running daemon reloads
 stakectl analytics [--since DATE] [--until DATE] [--lane K]  # Aggregates: by game, strategy, lane, top 5
@@ -461,7 +461,7 @@ cd stake && PYTHONPATH=. python3 -m tg.bot
 | `/tweak <param> <value>` | Change a setting of a running session (e.g. `/tweak delay 0.1`) |
 | `/diagnose` | Bottleneck analysis of a running session |
 | `/analytics [since] [until]` | Lifetime or date-windowed analytics (e.g. `/analytics 2026-08-14`) |
-| `/web` | Open web dashboard |
+| `/web` | Dashboard sign-in link (one use, 5 minutes); needs `STAKE_DASHBOARD_URL` and `STAKE_TG_DASHBOARD_SECRET` |
 | `/benchmark` | Test API response speed |
 
 ### Architecture

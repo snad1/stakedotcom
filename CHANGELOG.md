@@ -1,5 +1,22 @@
 # Changelog
 
+## stakectl 2.12 / TG v1.16.0 - the old web is removed (2026-12-07)
+
+- `web/` is deleted: the FastAPI app, its `install.sh`, its requirements and its templates. The casino dashboard serves its pages.
+- `stakectl web remove` stops, disables and deletes a leftover `stake-web` unit, and keeps `~/stake-web` (its database and `.env`) for you to delete by hand. Every other `stakectl web ...` only prints where the dashboard is.
+- `status-all` lists the old web only while its unit file still exists. `start-all` no longer starts it. `stop-all` still stops it. `stakectl update` no longer copies or restarts any web files.
+- TG `/web` sends a one-use dashboard sign-in link that expires in 5 minutes, signed by `shared.tg.dashboard_link`. It needs `STAKE_DASHBOARD_URL` and `STAKE_TG_DASHBOARD_SECRET` (the dashboard's `tg_login_secret`, 32+ bytes); without them, or with a weak secret, it replies "The web dashboard isn't set up yet." and logs what is missing. The old-web JWT link, `STAKE_WEB_URL` and `STAKE_WEB_SECRET_KEY` are gone, and so is `python-jose`.
+- Needs casino-shared 0.17.0; the TG bot refuses to start on an older one and says to run `stakectl update`.
+- **Rollback:** revert this commit and run `stakectl update`.
+
+**Tests**:
+- `tests/test_ctl_web_remove.py` (new): `web remove` with and without a leftover unit, the dashboard pointer, `status-all`, `stop-all` and no web step in `update`;
+- `tests/test_tg_web_link.py` (new): the link with a good secret, "isn't set up yet" without the URL, without the secret or with a weak one;
+- `tests/test_security_hotfix.py` drops the old-web credential, authz and secret-rendering tests; the conftest drops the old-web env;
+- the version pins are updated.
+
+`STAKECTL_VERSION` `2.11` -> `2.12`, `tg.VERSION` `1.15.0` -> `1.16.0`.
+
 ## CLI v1.29.0, stakectl 2.11 - presets, readable config, lanes that stay stopped, a lane that never sits idle on a locked database (2026-12-07)
 
 Mirrors WolfBet v2.65.1 to v2.69.0 and wolfctl 3.29. Needs casino-shared 0.16.0; with an older one the bot stops at start with `casino-shared 0.16.0 or newer is needed: run stakectl update`.
