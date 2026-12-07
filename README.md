@@ -244,7 +244,7 @@ python3 stake.py --list-presets
 python3 stake.py --preset my_strategy
 ```
 
-Presets are stored in `~/.stake_presets.json`.
+Presets are stored in the config's `presets` block. A lane runs from one with `laneK.preset=NAME` (`default` = Base), and `preset.NAME.KEY=VALUE` edits it. An old `~/.stake_presets.json` is imported once and renamed `.imported`.
 
 ---
 
@@ -376,7 +376,7 @@ stakectl version            # Bot and stakectl versions
 | `stake.py` | Main bot (single file) |
 | `~/.stake_autobot.db` | SQLite database (sessions + bets) |
 | `~/.stake_autobot.json` | Saved config for `--resume` |
-| `~/.stake_presets.json` | Named strategy presets |
+| `~/.stake_presets.json.imported` | Old presets file, kept after its presets moved into the config's `presets` block |
 | `~/.stake_logs/stake.log` | Daily rotating log (30 days) |
 | `~/.stake_autobot_live.json` | Live state for `--status` / `--monitor` |
 | `~/.stake_autobot.pid` | PID file for `--stop` |

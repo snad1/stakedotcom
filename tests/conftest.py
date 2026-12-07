@@ -48,7 +48,7 @@ def sleeps():
 
 @pytest.fixture(autouse=True)
 def _sandbox(tmp_path, monkeypatch, sleeps):
-    for name in ("DB_PATH", "CONFIG_PATH", "STATE_PATH", "PID_PATH", "PRESET_PATH",
+    for name in ("DB_PATH", "CONFIG_PATH", "STATE_PATH", "PID_PATH", "PRESET_PATH", "PAUSE_PATH",
                  "CF_CACHE_PATH", "RUN_PATH"):
         monkeypatch.setattr(st, name, str(tmp_path / f"cli_{name.lower()}"))
     monkeypatch.setattr(tg_database, "DATA_DIR", str(tmp_path / "tg"))
