@@ -1,7 +1,7 @@
 805e57f7ce269141f1e000eeab431894059af15d685a8d75dac3efad2d51f02d  stake-cli-analytics-v1.json
-d8aa4e4566355a7daaf6649a8badcbb9ab8b7262cb7ea0b1868194f4eef4ba19  stake-cli-config-dry-run-v1.json
-19e1ebd8c8cb1e91909cf34f80ca7e6a6b667f6a44330bfb678e89fd2a3d5907  stake-cli-config-schema-v1.json
-cbc170918651b8114a5302410d68f70522f2593aa2b79156d4fedbbc64b5b260  stake-cli-config-show-v1.json
+3c06ce50689c603aefa648da0814eeb87c1f7e4835ac79ae2072edee94e6bb94  stake-cli-config-dry-run-v1.json
+c0a5913039d6494372ef3c6b421afe076adbf191734d980a8198898d64ce0f3b  stake-cli-config-schema-v1.json
+0ed3087a04e218158f441b8e891f21ded1a07db41eaccc4d27016adfbc8bc7ca  stake-cli-config-show-v1.json
 b00238ad1d60652d9059a0b39e178ebbb72c9b3c5cd8719a721cc7c831f254fd  stake-cli-last-bets-v1.json
 bf1179a530d06d912311de5c9daf6233461ecd23aebd21911cb32a6bd42ee8b6  stake-cli-session-bets-v1.json
 c0241fec4a6161cae83865336d051a2a062d242b78fb45da7ee5481f46c38857  stake-cli-status-v1.json

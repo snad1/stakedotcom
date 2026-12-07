@@ -13,7 +13,6 @@ Run: APP_ENV=testing .venv-test/bin/python -m pytest stakedotcom/tests -q
 
 import inspect
 import json
-import os
 import queue
 import re
 import signal
@@ -304,7 +303,7 @@ def test_cleanup_no_db(capsys):
     assert "No database found" in capsys.readouterr().out
 
 
-def test_retention_worker_calls_cleanup_live(cli_state, monkeypatch):
+def test_retention_worker_purges_live_bets(cli_state, monkeypatch):
     s = cli_state()
     s.purge_days = 7
     calls = []
@@ -313,7 +312,7 @@ def test_retention_worker_calls_cleanup_live(cli_state, monkeypatch):
         calls.append((path, bet_age_days))
         s.running = False
         return 0
-    monkeypatch.setattr(st, "cleanup_live_bets", fake_cleanup)
+    monkeypatch.setattr(st, "purge_live_bets", fake_cleanup)
     st._retention_worker()
     assert calls == [(st.DB_PATH, 7)]
 
@@ -321,13 +320,13 @@ def test_retention_worker_calls_cleanup_live(cli_state, monkeypatch):
 def test_retention_worker_exits_when_stopped(cli_state, monkeypatch):
     s = cli_state()
     s.running = False
-    monkeypatch.setattr(st, "cleanup_live_bets", lambda *a, **k: pytest.fail("no purge"))
+    monkeypatch.setattr(st, "purge_live_bets", lambda *a, **k: pytest.fail("no purge"))
     st._retention_worker()
 
 
 def test_main_startup_purge_and_threads():
     src = inspect.getsource(st.main)
-    assert "cleanup_old_bets(DB_PATH, bet_age_days=state.purge_days)" in src
+    assert "cleanup_old_bets(DB_PATH, bet_age_days=state.purge_days, vacuum=False)" in src
     assert "_retention_worker" in src and "_start_bet_writer()" in src
     assert src.count("_stop_bet_writer(") == 3       # SIGTERM, daemon exit, TUI exit
 
@@ -612,15 +611,17 @@ def test_wizard_has_advanced_and_preset_steps():
     assert "Step 6b / 8" in src and "pipeline" not in src.lower()
 
 
-def test_new_keys_persist_in_config_and_presets(monkeypatch):
+def test_system_keys_persist_in_config_but_never_in_presets(monkeypatch):
     for k in ("purge_days", "db_write_mode"):
-        assert k in st._CONFIG_KEYS and k in st._PRESET_KEYS and k in st._LIVE_RELOAD_KEYS
-    assert "proxy" not in st._PRESET_KEYS
-    st.state.purge_days, st.state.db_write_mode = 9, "sync"
+        assert k in st._CONFIG_KEYS and k in st._LIVE_RELOAD_KEYS
+        assert k not in st._preset_fields()
+    assert "proxy" not in st._preset_fields()
+    st.state.purge_days, st.state.db_write_mode, st.state.bet_delay = 9, "sync", 0.5
     st.save_preset("p")
     monkeypatch.setattr(st, "state", st.BotState())
     st.load_preset("p")
-    assert (st.state.purge_days, st.state.db_write_mode) == (9, "sync")
+    assert st.state.bet_delay == 0.5
+    assert (st.state.purge_days, st.state.db_write_mode) != (9, "sync")
 
 
 def test_reload_picks_up_purge_days():
