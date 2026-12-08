@@ -21,11 +21,11 @@ import time
 from pathlib import Path
 
 import pytest
-
-import stake as st
 from shared.core.session_rules import should_restart
 
-from .fakes import FakeCasino, FakeResponse, GQL, CF_PAGE
+import stake as st
+
+from .fakes import CF_PAGE, GQL, FakeCasino, FakeResponse
 
 FORBIDDEN = ("access_token", "lockdown_token", "cookie", "game", "purge_days", "db_write_mode")
 
@@ -210,7 +210,7 @@ def test_config_set_forbidden_lane_key_exits_2(saved_config, key, capsys):
 
 
 @pytest.mark.parametrize("pairs", [["lanes=0"], ["lanes=11"], ["lanes=x"],
-                                   ["lane1.maxloss=1"], ["lane100.maxloss=1"],
+                                   ["lane0.maxloss=1"], ["lane100.maxloss=1"],
                                    ["lane_split=half"], ["lane2.lane_split=bet"],
                                    ["lane2.maxloss=abc"], ["lane2.nope=1"]])
 def test_config_set_lane_syntax_refused(saved_config, pairs):
@@ -397,7 +397,6 @@ def test_lane_one_does_not_stagger(cli_state, monkeypatch, sleeps):
 # ── lanes status ───────────────────────────────────────────────────────
 
 def test_lanes_status_table(monkeypatch, capsys):
-    import os
     monkeypatch.setattr(st.console, "width", 160)
     Path(st.CONFIG_PATH).write_text(json.dumps({"lanes": {"count": 3}}))
     Path(st.STATE_PATH).write_text(json.dumps(
@@ -421,7 +420,6 @@ def test_lanes_status_without_files_lists_lane_one_not_running(monkeypatch, caps
 
 
 def test_a_lane_that_never_ran_is_listed_not_running(monkeypatch, capsys):
-    import os
     monkeypatch.setattr(st.console, "width", 160)
     Path(st.CONFIG_PATH).write_text(json.dumps({"lanes": {"count": 2}}))
     Path(st.STATE_PATH).write_text(json.dumps({"pid": os.getpid(), "session_id": 3, "profit": 0.0}))
