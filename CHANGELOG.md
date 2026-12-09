@@ -1,5 +1,13 @@
 # Changelog
 
+## install.sh - a stopped TG bot stays stopped (2026-12-09)
+
+- The TG watchdog that `install.sh` installs restarted `stake-tg` every 2 minutes whenever its heartbeat was stale, and a stopped or disabled TG bot never writes one, so it kept starting a TG bot the owner had stopped. The watchdog now acts only while `stake-tg` is running: a stuck TG bot is still restarted, a stopped one is left alone.
+- Applies to new installs. This bot's watchdog is not installed on the live host, so nothing changes there.
+- **Rollback:** revert this commit.
+
+**Tests**: a stopped TG bot gets no restart; a running one with no heartbeat is restarted.
+
 ## CLI v1.30.0 - lane 1 takes its own values (2026-12-08)
 
 - Lane 1 takes its own values, like every other lane: `--config-set lane1.KEY=VALUE` sets one, `lane1.KEY=default` drops it. Lane 1 runs Base, then its preset, then its own values. Base itself is unchanged.
