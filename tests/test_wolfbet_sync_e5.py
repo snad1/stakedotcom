@@ -737,7 +737,7 @@ def test_parse_config_set_pairs():
     with pytest.raises(ValueError):
         st._parse_config_set_pairs(["nokey"])
     with pytest.raises(ValueError):
-        st._parse_config_set_pairs(["game=dice"])
+        st._parse_config_set_pairs(["dice_target=50"])
 
 
 def test_config_show_masks_secrets(saved_config, capsys):

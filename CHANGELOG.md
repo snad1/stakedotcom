@@ -1,5 +1,17 @@
 # Changelog
 
+## CLI v1.31.0 - game, dice direction, strategy and custom rules on the Config page (2026-12-09)
+
+- `--config-set` now takes `game` (limbo / dice), `dice_condition` (above / below), `strategy_key` (1-7), `delay_martin_threshold` and `custom_rules_text`. Before, only the setup wizard could change them, so the dashboard Config page did not show them.
+- `--config-schema` places them under Strategy and Game. It labels strategies "Martingale (2)" ... "Rule-Based (7)" and games "Limbo" / "Dice", and it sends the rule menus the dashboard's rules builder reads.
+- `game` is shared by every lane: a change waits until every lane restarts, and a lane cannot take its own game. Strategy, dice direction and threshold wait for the lane's restart. Custom rules apply live.
+- Switching to dice or changing the direction recomputes the dice target from the payout multiplier, as the wizard does.
+- Refused with a plain message: an unknown game or strategy, a direction other than above / below, a threshold below 1, rules over 4000 characters or with no valid rule.
+- Contract: `stake-cli-config-schema-v1.json` now has WolfBet's shape (rules format, `max_length`, `rule_options`, `choice_labels`). Copy it from casino-dashboard.
+- **Rollback:** revert this commit and the contract change. Values saved through the page stay in the config, and the wizard still reads them.
+
+**Tests**: `tests/test_config_page_keys.py` (new): schema places and labels; Rule-Based plus a rule saves and loads; rules off clears them; dice derives the target; threshold saves; bad values are refused and nothing is saved; a lane cannot take its own game. The unknown-key snapshot lists the new keys.
+
 ## CLI v1.30.1 - dashboard reads start faster (2026-12-09)
 
 - requests, rich and curl_cffi now load on first use, not at start. A read the dashboard makes (`--lane-ids`, `--status --json`, `--config-show --json`) never loads them, so it costs about 33 ms of CPU locally instead of 95 ms. Output and exit codes are unchanged.

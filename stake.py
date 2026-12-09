@@ -658,7 +658,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.30.1"
+VERSION      = "1.31.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -2199,6 +2199,7 @@ _TWEAK_PARAMS = {
     "proxy", "purge_days", "db_write_mode",
     "events_enabled", "events_url",
     "currency", "key_ref", "proxy_ref",
+    "game", "dice_condition", "strategy_key", "delay_martin_threshold", "custom_rules_text",
 }
 _TWEAK_OFF_VALUES = (None, "", "off", "none", "0", "disable", "false", "no", "n")
 
@@ -2206,6 +2207,8 @@ _TWEAK_OFF_VALUES = (None, "", "off", "none", "0", "disable", "false", "no", "n"
 # published by --config-schema. A rule states only what _apply_mutation enforces; "clamps"
 # means out-of-range input is clamped, not refused.
 _URL_SCHEMES_PROXY = ("http", "https", "socks5")
+DICE_CONDITIONS = ("above", "below")
+RULES_MAX_CHARS = 4000
 _CONFIG_VALUE_RULES = {
     "bet_delay":              {"type": "number"},
     "basebet_pct":            {"type": "number", "off_allowed": True},
@@ -2246,6 +2249,12 @@ _CONFIG_VALUE_RULES = {
     "currency":               {"type": "string", "choices": tuple(CURRENCIES)},
     "key_ref":                {"type": "string", "format": "vault_id"},
     "proxy_ref":              {"type": "string", "format": "vault_id", "off_allowed": True},
+    "game":                   {"type": "string", "choices": tuple(GAMES)},
+    "dice_condition":         {"type": "string", "choices": DICE_CONDITIONS},
+    "strategy_key":           {"type": "string", "choices": tuple(sorted(STRATEGIES, key=int))},
+    "delay_martin_threshold": {"type": "integer", "min": 1},
+    "custom_rules_text":      {"type": "string", "format": "rules", "max_length": RULES_MAX_CHARS,
+                               "off_allowed": True},
 }
 
 
@@ -2479,6 +2488,50 @@ def _apply_mutation(changes: dict) -> list:
     if "win_mult" in changes:
         state.win_mult = _num("win_mult", changes["win_mult"])
         msgs.append(f"Win mult: {state.win_mult:.2f}")
+
+    if "game" in changes:
+        game = str(changes["game"]).strip().lower()
+        if game not in GAMES:
+            raise ValueError(f"game must be one of {', '.join(GAMES)}, got {changes['game']!r}")
+        state.game = game
+        msgs.append(f"Game: {GAMES[game]['label']} (restart every lane to apply)")
+    if "dice_condition" in changes:
+        condition = str(changes["dice_condition"]).strip().lower()
+        if condition not in DICE_CONDITIONS:
+            raise ValueError(f"dice_condition must be above or below, got {changes['dice_condition']!r}")
+        state.dice_condition = condition
+        msgs.append(f"Dice direction: {condition} (restart to apply)")
+    if state.game == "dice" and ("game" in changes or "dice_condition" in changes):
+        state.dice_target = _dice_target_for(state.multiplier_target, state.dice_condition)
+        msgs.append(f"Dice target: {state.dice_condition} {state.dice_target}")
+
+    if "strategy_key" in changes:
+        key = str(changes["strategy_key"]).strip()
+        if key not in STRATEGIES:
+            raise ValueError(f"strategy_key must be one of {', '.join(sorted(STRATEGIES, key=int))}, "
+                             f"got {changes['strategy_key']!r}")
+        state.strategy_key = key
+        state.strategy = STRATEGIES[key][0]
+        msgs.append(f"Strategy: {state.strategy} (restart to apply)")
+    if "delay_martin_threshold" in changes:
+        threshold = _num("Delay Martingale threshold", changes["delay_martin_threshold"], int)
+        if threshold < 1:
+            raise ValueError("Delay Martingale threshold must be at least 1")
+        state.delay_martin_threshold = threshold
+        msgs.append(f"Delay Martingale threshold: {threshold} (restart to apply)")
+    if "custom_rules_text" in changes:
+        raw = changes["custom_rules_text"]
+        text = "" if _is_off(raw) else str(raw).strip()
+        if len(text) > RULES_MAX_CHARS:
+            raise ValueError(f"Custom rules must be at most {RULES_MAX_CHARS} characters")
+        try:
+            rules = _load_rules_from_text(text)
+        except (AttributeError, TypeError, ValueError):
+            rules = []
+        if text and not rules:
+            raise ValueError("Custom rules: no valid rule found")
+        state.custom_rules_text, state.custom_rules = text, rules
+        msgs.append(f"Custom rules: {len(rules)} rule(s)")
 
     return msgs
 
@@ -7543,10 +7596,15 @@ _SCHEMA_HELP = {
 # config-set accepts appears once; the schema emits keys in this order.
 _CONFIG_LAYOUT = (
     ("Strategy", (
+        ("strategy_key", "Strategy"),
         ("loss_mult", "Multiply on loss"),
         ("win_mult", "Multiply on win"),
+        ("delay_martin_threshold", "Losses before multiplying"),
+        ("custom_rules_text", "Custom rules"),
     )),
     ("Game", (
+        ("game", "Game"),
+        ("dice_condition", "Dice direction"),
         ("multiplier_target", "Payout multiplier"),
         ("currency", "Currency"),
     )),
@@ -7601,6 +7659,24 @@ _CONFIG_PLACES = tuple((group, key, title)
                        for group, fields in _CONFIG_LAYOUT for key, title in fields)
 
 
+_VALUELESS_ACTIONS = frozenset({"switch", "stop"})
+
+
+def _rule_options() -> dict:
+    """The wizard's rule menus (condition, fields, operators, actions) for a rule builder."""
+    return {
+        "cond_types": list(COND_TYPES.values()),
+        "seq_modes": [{"key": key, "label": label} for key, label in SEQ_MODES.values()],
+        "seq_triggers": list(SEQ_TRIGGERS.values()),
+        "profit_fields": list(PROFIT_FIELDS.values()),
+        "bet_fields": list(BET_FIELDS.values()),
+        "ops": [{"key": key, "label": label} for key, label in CMP_OPS.values()],
+        "actions": [{"key": key, "label": label,
+                     "value": not (key.startswith("reset_") or key in _VALUELESS_ACTIONS)}
+                    for key, label in RULE_ACTIONS.values()],
+    }
+
+
 def _config_schema_data() -> dict:
     """Every key --config-set accepts: value rule, aliases, default, live reload, lane override, help."""
     defaults = BotState()
@@ -7625,6 +7701,12 @@ def _config_schema_data() -> dict:
         for name in ("choices", "schemes"):
             if name in entry:
                 entry[name] = list(entry[name])
+        if entry["key"] == "custom_rules_text":
+            entry["rule_options"] = _rule_options()
+        if entry["key"] == "strategy_key":
+            entry["choice_labels"] = {k: f"{STRATEGIES[k][0]} ({k})" for k in entry["choices"]}
+        if entry["key"] == "game":
+            entry["choice_labels"] = {k: GAMES[k]["label"] for k in entry["choices"]}
     return {"keys": keys,
             "lanes": {"count": {"min": 1, "max": lanes_max(_read_config_raw() or {})},
                       "split": {"choices": list(LANE_SPLIT_MODES)},
