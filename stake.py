@@ -9,6 +9,7 @@
 import argparse
 import csv
 import fcntl
+import functools
 import hashlib
 import json
 import logging
@@ -25,6 +26,8 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta
+from importlib import import_module
+from importlib.util import find_spec
 from logging.handlers import TimedRotatingFileHandler
 from urllib.parse import urlsplit
 
@@ -104,6 +107,7 @@ try:
         split_registry_pairs,
         take_drain,
     )
+    from shared.core.lazy import LazyGlobal
     from shared.core.vault import (
         KEY_ID_RE,
         Vault,
@@ -115,8 +119,23 @@ try:
         vault_secret,
     )
 except ImportError:
-    print("casino-shared 0.16.0 or newer is needed: run stakectl update", file=sys.stderr)
+    print("casino-shared 0.20.0 or newer is needed: run stakectl update", file=sys.stderr)
     sys.exit(1)
+
+# Loaded on first use: a short read such as --status --json never needs them.
+requests = LazyGlobal(globals(), "requests", lambda: import_module("requests"))
+box = LazyGlobal(globals(), "box", lambda: import_module("rich.box"))
+Align = LazyGlobal(globals(), "Align", lambda: import_module("rich.align").Align)
+Console = LazyGlobal(globals(), "Console", lambda: import_module("rich.console").Console)
+Group = LazyGlobal(globals(), "Group", lambda: import_module("rich.console").Group)
+Layout = LazyGlobal(globals(), "Layout", lambda: import_module("rich.layout").Layout)
+escape = LazyGlobal(globals(), "escape", lambda: import_module("rich.markup").escape)
+Panel = LazyGlobal(globals(), "Panel", lambda: import_module("rich.panel").Panel)
+Confirm = LazyGlobal(globals(), "Confirm", lambda: import_module("rich.prompt").Confirm)
+Prompt = LazyGlobal(globals(), "Prompt", lambda: import_module("rich.prompt").Prompt)
+Rule = LazyGlobal(globals(), "Rule", lambda: import_module("rich.rule").Rule)
+Table = LazyGlobal(globals(), "Table", lambda: import_module("rich.table").Table)
+Text = LazyGlobal(globals(), "Text", lambda: import_module("rich.text").Text)
 from shared.core.run_increment import (
     PROFIT_INCREMENT_SCOPES,
     bumps_for_base,
@@ -139,34 +158,25 @@ try:
 except ImportError:
     pass
 
-try:
-    import requests
-    from rich import box
-    from rich.align import Align
-    from rich.console import Console, Group
-    from rich.layout import Layout
-    from rich.markup import escape
-    from rich.panel import Panel
-    from rich.prompt import Confirm, Prompt
-    from rich.rule import Rule
-    from rich.table import Table
-    from rich.text import Text
-except ImportError:
+if find_spec("requests") is None or find_spec("rich") is None:
     print("Missing dependencies. Run:  pip install requests rich")
     sys.exit(1)
 
 # curl_cffi impersonates Chrome TLS fingerprint to bypass Cloudflare
-_HAS_CFFI = False
-try:
-    from curl_cffi import requests as cffi_requests
-    _http = cffi_requests.Session(impersonate="chrome")
-    _HAS_CFFI = True
-except ImportError:
+_HAS_CFFI = find_spec("curl_cffi") is not None
+cffi_requests = LazyGlobal(globals(), "cffi_requests", lambda: import_module("curl_cffi.requests"))
+
+
+def _first_http():
+    if _HAS_CFFI:
+        return cffi_requests.Session(impersonate="chrome")
     try:
-        import cloudscraper
-        _http = cloudscraper.create_scraper()
+        return import_module("cloudscraper").create_scraper()
     except ImportError:
-        _http = requests.Session()
+        return requests.Session()
+
+
+_http = LazyGlobal(globals(), "_http", _first_http)
 
 _warned_no_cffi_proxy = False
 
@@ -184,13 +194,16 @@ def _recreate_http(impersonate: str = "chrome"):
             logger.warning("proxy set but curl_cffi is not installed -- proxy is ignored "
                            "(pip install curl_cffi)")
         return
+    kwargs = {"impersonate": impersonate}
+    if getattr(state, "proxy", None):
+        kwargs["proxy"] = state.proxy
+    if isinstance(_http, LazyGlobal):
+        _http = LazyGlobal(globals(), "_http", lambda: cffi_requests.Session(**kwargs))
+        return
     try:
         _http.close()
     except Exception:
         pass
-    kwargs = {"impersonate": impersonate}
-    if getattr(state, "proxy", None):
-        kwargs["proxy"] = state.proxy
     _http = cffi_requests.Session(**kwargs)
 
 # FlareSolverr: solve Cloudflare challenges, then use cookies with curl_cffi
@@ -645,7 +658,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.30.0"
+VERSION      = "1.30.1"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -1930,7 +1943,16 @@ class BotState:
 
 
 state   = BotState()
-console = Console()
+console = LazyGlobal(globals(), "console", lambda: Console())
+
+
+def _console_to_stderr() -> None:
+    """Send Rich output to stderr, so stdout carries only the JSON document."""
+    global console
+    if isinstance(console, LazyGlobal):
+        console = LazyGlobal(globals(), "console", lambda: Console(file=sys.stderr))
+    else:
+        console.file = sys.stderr
 
 
 # ===========================================================
@@ -2522,8 +2544,15 @@ def api_get_balances() -> list:
     return []
 
 LOGIN_REFUSED = "login refused"
-_TIMEOUTS = (requests.exceptions.Timeout,) + (
-    (cffi_requests.exceptions.Timeout,) if _HAS_CFFI else ())
+
+
+@functools.cache
+def _timeouts() -> tuple:
+    """The timeout errors of the loaded HTTP clients, read only when a request fails."""
+    return (requests.exceptions.Timeout,) + (
+        (cffi_requests.exceptions.Timeout,) if _HAS_CFFI else ())
+
+
 RETRY_AFTER_MAX = 60
 WORKER_KEY_REFUSED = "proxy key refused"
 def _set_block(reason: str, message: str) -> None:
@@ -2837,7 +2866,7 @@ def api_place_bet(amount: float) -> dict | None:
             logger.error("API error: %s", err)
             with state.lock:
                 state.last_error = err[:120]
-    except _TIMEOUTS:
+    except _timeouts():
         logger.warning("REQUEST TIMEOUT on bet #%d", state.total_bets + 1)
         with state.lock:
             state.last_error = "Request timeout -- retrying..."
@@ -8929,7 +8958,7 @@ def main():
         sys.stderr.write("--before works with --stats --json\n")
         sys.exit(2)
     if args.json:
-        console.file = sys.stderr   # stdout carries only the JSON document
+        _console_to_stderr()
 
     if args.verbose:
         logger.setLevel(logging.DEBUG)

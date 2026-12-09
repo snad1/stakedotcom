@@ -1,5 +1,14 @@
 # Changelog
 
+## CLI v1.30.1 - dashboard reads start faster (2026-12-09)
+
+- requests, rich and curl_cffi now load on first use, not at start. A read the dashboard makes (`--lane-ids`, `--status --json`, `--config-show --json`) never loads them, so it costs about 33 ms of CPU locally instead of 95 ms. Output and exit codes are unchanged.
+- The console and the HTTP session are built on first use, once, and then replace their stand-in, so a bet pays nothing extra. The session still takes the saved proxy when it is built.
+- Needs casino-shared 0.20.0 (`shared.core.lazy`); an older install says to run `stakectl update` instead of a traceback.
+- **Rollback:** revert this commit.
+
+**Tests**: `tests/test_lazy_imports.py` (new): the dashboard reads and a JSON error load none of requests, rich or curl_cffi; the console and the HTTP session become the real objects on first use.
+
 ## install.sh - a stopped TG bot stays stopped (2026-12-09)
 
 - The TG watchdog that `install.sh` installs restarted `stake-tg` every 2 minutes whenever its heartbeat was stale, and a stopped or disabled TG bot never writes one, so it kept starting a TG bot the owner had stopped. The watchdog now acts only while `stake-tg` is running: a stuck TG bot is still restarted, a stopped one is left alone.
