@@ -1,5 +1,48 @@
 # Changelog
 
+## CLI v1.32.0 - session box: pre-bet loss cap, phases, loss restart, balance goal (2026-12-10)
+
+WolfBet's session box (WolfBet CLI v2.38.0) now runs on Stake too. Everything is off by default, and with it off a session bets exactly as before. None of this changes the odds. It only chooses how a loss arrives.
+
+| Setting | What it does |
+|---|---|
+| `hard_cap` | Checks the next bet before it is placed. A bet that would take the session loss past `max_loss`, or the balance below `stop_on_balance`, is not placed. The session ends with "Loss cap" or "Balance floor". |
+| `restart_after_loss` | Starts a new session after a session ends at its loss cap. Needs `recurring`, `hard_cap`, `max_loss` and `stop_on_balance`, and a balance still above the floor. |
+| `balance_goal` | Stops the bot when the balance reaches this amount. It never restarts. |
+| `hybrid_recover_at`, `hybrid_recover_strategy`, `hybrid_recover_bet` | At this session loss, bets with another strategy (1-6) from its own first bet (a multiple of `base_bet`) until the session is back to break-even. |
+| `hybrid_press_at`, `hybrid_press_floor`, `hybrid_press_strategy`, `hybrid_press_bet` | At this session profit, bets with another strategy until profit falls to the floor or the session cashes out at `max_profit`. |
+
+- Setting a phase threshold switches the pre-bet cap on too. Rule-Based (7) cannot be a phase strategy.
+- A phase switch logs `PHASE session N: base (...) -> recover (...)`. The session row reads "Hybrid: <strategy>" when phases are on.
+- `config-set` warns, naming the setting, when the rules cannot work. Examples: a cap without `max_loss`, a restart without a floor, a first bet larger than the cap, thresholds out of order. The bot then refuses to start with the same message. The service exits 0, so its unit does not retry and then start betting by itself once the config is fixed.
+- The Config page gains a "Strategy switching" section. "Stop at balance goal" and "Never bet past a stop" are under Stops, and "New session after a capped loss" is under Restarts. Every key is per lane and applies on the next start.
+- The checks per bet are in-memory arithmetic only.
+- Needs casino-shared 0.21.0 (`shared.core.session_box`). An older install says to run `stakectl update` instead of showing a traceback.
+- **Rollback:** revert this commit. Saved session box keys are then ignored.
+
+**Tests**: `tests/test_session_box.py` (new):
+- the cap stops before the bet that would pass `max_loss`, allows an exact fit and keeps the floor;
+- without the cap the bet is placed;
+- a capped loss restarts only with every guard, and the loop opens a new session;
+- the balance goal stops for good;
+- phases pick the strategy and first bet, and the loop bets the recovery strategy and returns to base;
+- config-set saves, switches off, refuses bad values and warns;
+- a round trip and a lane override work;
+- the start-up refusal uses the right exit code;
+- the Config page shows the new section.
+
+`tests/test_lane_registry.py`: an install without `session_box` gets the update message.
+
+## stakectl 2.13 - pause, resume and reload from the dashboard (2026-12-10)
+
+- `stakectl pause [K|all]`, `stakectl resume [K|all]` and `stakectl reload [K|all]` send SIGUSR1, SIGUSR2 or SIGHUP to lane K or to every running lane (default all), as wolfctl does. The bot already handled these signals, so its code does not change.
+- A pause survives restarts through the existing pause marker. `resume` also clears the marker of a lane that is not running, so it starts unpaused.
+- A pid is signalled only when its `/proc` command line runs `stake.py`, so a stale pid file never hits another process. A bad lane number exits 2, and no running lane exits 1.
+- The dashboard's Pause, Resume, Pause all, Resume all and Reload buttons use these verbs (casino-dashboard, same release).
+- **Rollback:** revert this commit. The dashboard then gets "unknown command" for these buttons until its own change is reverted too.
+
+**Tests**: `tests/test_stakectl_signals.py` (new): each verb reaches only the named lane; `all` and the default reach every running lane and skip a stale pid; a pid that is not the bot is refused; bad lane numbers exit 2; a garbage pid file is skipped; help lists the verbs.
+
 ## CLI v1.31.1 - each lane and preset picks its own game (2026-12-10)
 
 - `game` is now a lane setting, as in WolfBet. A preset or a lane can play Dice while Base plays Limbo. Before, the game was shared by every lane, so the Config page showed Game on the Base tab only and a lane on a Dice preset still bet Limbo.
