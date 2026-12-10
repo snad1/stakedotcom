@@ -50,7 +50,7 @@ def _mk_engine(db):
 
 # ── VERSION ───────────────────────────────────────────────
 def test_cli_version():
-    assert st.VERSION == "1.31.0"
+    assert st.VERSION == "1.31.1"
 
 
 def test_tg_version():

@@ -141,13 +141,14 @@ def test_load_config_applies_lane_overrides(saved_config):
                  overrides={"2": {"max_loss": 1.5, "multiplier_target": 3.0,
                                   "streak_delay_loss": "3:2.5",
                                   "currency": "btc", "proxy": "socks5://10.0.0.1:1080",
-                                  "game": "dice"}})
+                                  "game": "dice", "purge_days": 9}})
     s = _fresh_load(2)
     assert s.lanes_count == 3
     assert s.max_loss == 1.5 and s.multiplier_target == 3.0
     assert s.streak_delay_loss == (3, 2.5)
     assert s.currency == "btc" and s.proxy == "socks5://10.0.0.1:1080"   # a lane's own account
-    assert s.game == "limbo"                                             # forbidden: base wins
+    assert s.game == "dice"                                              # a lane's own game
+    assert s.purge_days != 9                                             # forbidden: base wins
     s1 = _fresh_load(1)
     assert s1.max_loss is None and s1.multiplier_target == 2.0
 

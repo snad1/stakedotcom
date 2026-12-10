@@ -1,5 +1,14 @@
 # Changelog
 
+## CLI v1.31.1 - each lane and preset picks its own game (2026-12-10)
+
+- `game` is now a lane setting, as in WolfBet. A preset or a lane can play Dice while Base plays Limbo. Before, the game was shared by every lane, so the Config page showed Game on the Base tab only and a lane on a Dice preset still bet Limbo.
+- `lane2.game=dice` and `preset.NAME.game=dice` are accepted. The lane works out its dice target from its own multiplier and direction, and picks up the change when it restarts at its session end.
+- `--config-schema` sends `game` with `restart: lane` and `lane_overridable: true`, so the dashboard shows it on preset and lane tabs. The contract is unchanged.
+- **Rollback:** revert this commit. Lane and preset `game` values saved in the meantime are then ignored and Base's game applies again.
+
+**Tests**: a lane's own game and its derived dice target; a preset's own game; lane overrides load the lane's game while `purge_days` stays shared.
+
 ## CLI v1.31.0 - game, dice direction, strategy and custom rules on the Config page (2026-12-09)
 
 - `--config-set` now takes `game` (limbo / dice), `dice_condition` (above / below), `strategy_key` (1-7), `delay_martin_threshold` and `custom_rules_text`. Before, only the setup wizard could change them, so the dashboard Config page did not show them.

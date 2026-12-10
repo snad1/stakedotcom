@@ -658,7 +658,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.31.0"
+VERSION      = "1.31.1"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -689,8 +689,8 @@ _BASE_STATE_PATH, _BASE_PID_PATH = STATE_PATH, PID_PATH
 #   live    - a running lane re-reads it on SIGHUP
 #   lane    - the lane picks it up when it restarts
 #   service - shared by every lane, read at start: every lane must restart
-# The login itself, the game and the storage settings are shared; a lane may bet from its own
-# account through key_ref, currency and proxy / proxy_ref. The Cloudflare worker / WARP /
+# The login itself and the storage settings are shared; a lane may bet from its own account
+# through key_ref, currency and proxy / proxy_ref, and play its own game. The Cloudflare worker / WARP /
 # solver settings are CLI flags and env vars (--api-base, STAKE_API_BASE, FLARESOLVERR_URL),
 # not config keys, so they are shared by construction.
 _LIVE_PER_LANE = (
@@ -703,7 +703,7 @@ _LIVE_PER_LANE = (
     "proxy",
 )
 _LANE_RESTART = (
-    "currency", "multiplier_target", "dice_target", "dice_condition",
+    "currency", "game", "multiplier_target", "dice_target", "dice_condition",
     "strategy", "strategy_key", "win_mult", "loss_mult", "delay_martin_threshold",
     "profit_increment_scope", "key_ref", "proxy_ref",
 )
@@ -711,7 +711,7 @@ _SETTINGS = {
     **{k: ("live", True) for k in _LIVE_PER_LANE},
     **{k: ("live", False) for k in ("purge_days", "db_write_mode", "events_enabled", "events_url")},
     **{k: ("lane", True) for k in _LANE_RESTART},
-    **{k: ("service", False) for k in ("access_token", "lockdown_token", "cookie", "game")},
+    **{k: ("service", False) for k in ("access_token", "lockdown_token", "cookie")},
 }
 _LIVE_RELOAD_KEYS = frozenset(k for k, (apply, _) in _SETTINGS.items() if apply == "live")
 _LANE_FORBIDDEN_KEYS = frozenset(k for k, (_, per_lane) in _SETTINGS.items() if not per_lane)
@@ -2494,7 +2494,7 @@ def _apply_mutation(changes: dict) -> list:
         if game not in GAMES:
             raise ValueError(f"game must be one of {', '.join(GAMES)}, got {changes['game']!r}")
         state.game = game
-        msgs.append(f"Game: {GAMES[game]['label']} (restart every lane to apply)")
+        msgs.append(f"Game: {GAMES[game]['label']} (restart to apply)")
     if "dice_condition" in changes:
         condition = str(changes["dice_condition"]).strip().lower()
         if condition not in DICE_CONDITIONS:

@@ -33,7 +33,7 @@ def test_the_schema_places_the_new_keys_with_labels_and_rule_menus():
     assert next(k for k, v in keys.items() if v["group"] == "Strategy") == "strategy_key"
     assert keys["strategy_key"]["choice_labels"]["7"] == "Rule-Based (7)"
     assert keys["game"]["choice_labels"] == {"limbo": "Limbo", "dice": "Dice"}
-    assert keys["game"]["restart"] == "service" and not keys["game"]["lane_overridable"]
+    assert keys["game"]["restart"] == "lane" and keys["game"]["lane_overridable"]
     assert keys["dice_condition"]["choices"] == ["above", "below"]
     assert keys["delay_martin_threshold"]["min"] == 1
     rules = keys["custom_rules_text"]
@@ -86,5 +86,15 @@ def test_bad_values_are_refused_and_nothing_is_saved(saved_config, pair):
     assert _saved() == before
 
 
-def test_a_lane_cannot_take_its_own_game(saved_config):
-    assert st.cmd_config_set(["lane2.game=dice"]) == 2
+def test_a_lane_takes_its_own_game_with_a_derived_target(saved_config):
+    st.state.multiplier_target = 2.0
+    st.save_config()
+    assert st.cmd_config_set(["lane2.game=dice", "lane2.dice_condition=below"]) == 0
+    lane2 = _saved()["lanes"]["items"]["2"]["overrides"]
+    assert lane2["game"] == "dice" and lane2["dice_target"] == st._dice_target_for(2.0, "below")
+    assert _saved()["game"] == "limbo"
+
+
+def test_a_preset_takes_its_own_game(saved_config):
+    assert st.cmd_config_set(["preset.dice-x.game=dice", "lane1.preset=dice-x"]) == 0
+    assert _saved()["presets"]["dice-x"]["game"] == "dice"
