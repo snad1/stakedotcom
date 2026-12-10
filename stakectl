@@ -13,6 +13,8 @@ WEB_SERVICE="stake-web"
 # Parallel lanes: lane 1 = $SERVICE, every other lane id K = stake-lane@K
 LANE_SERVICE="stake-lane"
 LANE_ID_MAX=99
+# pause / resume / reload read /proc to check a pid is the bot before signalling it.
+PROC_DIR="${STAKECTL_PROC_DIR:-/proc}"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 PYTHON="$INSTALL_DIR/venv/bin/python3"
 BOT="$INSTALL_DIR/stake.py"
@@ -22,7 +24,7 @@ DB="$HOME/.stake_autobot.db"
 SCRIPT_NAME="stakectl"
 # Grep-parsed by update / refresh / doctor to spot an installed copy older
 # than the repo copy: keep the format `STAKECTL_VERSION=X.Y`.
-STAKECTL_VERSION=2.12
+STAKECTL_VERSION=2.13
 
 usage() {
     echo ""
@@ -39,6 +41,7 @@ usage() {
     echo "    stakectl restart --rolling   Restart every running lane at its own session end"
     echo "    stakectl lanes [N] [--split none|budget|bet|both] [--max N]   Show or set parallel lanes"
     echo "    stakectl lane add NAME [--from K] | remove K [--after-session] | rename K NAME   Change one lane; the others keep betting"
+    echo "    stakectl pause|resume|reload [K|all]   Pause or resume betting, or reload the saved config (default: every lane)"
     echo "    stakectl preset NAME Load a named preset and start as a daemon"
     echo "    stakectl key list | add ID [--label L] [--kind account|proxy|telegram] | rotate ID [--kind K] | delete ID"
     echo "                          Vault logins, proxies and the Telegram token (hidden prompts)"
@@ -346,6 +349,72 @@ lane_pause_file() {
         echo "$HOME/.stake_autobot.paused"
     else
         echo "$HOME/.stake_autobot.lane$1.paused"
+    fi
+}
+
+lane_pid_file() {
+    if [ "$1" -le 1 ]; then
+        echo "$HOME/.stake_autobot.pid"
+    else
+        echo "$HOME/.stake_autobot.lane$1.pid"
+    fi
+}
+
+# Send one signal to lane K or to every lane with a pid file. Only a pid whose cmdline
+# runs stake.py is signalled, so a stale pid file can never hit another process.
+cmd_signal() {
+    local verb="$1" sig="$2" target="${3:-all}" lanes k pid pidfile cmdline matched=0
+    case "$target" in
+        all)
+            lanes=1
+            for pidfile in "$HOME"/.stake_autobot.lane*.pid; do
+                k=${pidfile##*.lane}; k=${k%.pid}
+                case "$k" in ''|*[!0-9]*) ;; *) lanes="$lanes $k" ;; esac
+            done ;;
+        ''|*[!0-9]*) echo "Usage: stakectl $verb [K|all]  (K = 1-$LANE_ID_MAX)" >&2; exit 2 ;;
+        *)
+            if [ "$target" -lt 1 ] || [ "$target" -gt "$LANE_ID_MAX" ]; then
+                echo "Usage: stakectl $verb [K|all]  (K = 1-$LANE_ID_MAX)" >&2; exit 2
+            fi
+            lanes="$target" ;;
+    esac
+    for k in $lanes; do
+        pidfile=$(lane_pid_file "$k")
+        [ -f "$pidfile" ] || continue
+        pid=$(tr -d '[:space:]' < "$pidfile")
+        case "$pid" in
+            ''|*[!0-9]*) echo "lane $k: pid file holds no pid, skipped" >&2; continue ;;
+        esac
+        if [ ! -r "$PROC_DIR/$pid/cmdline" ]; then
+            echo "lane $k: not running (stale pid $pid)" >&2
+            continue
+        fi
+        cmdline=$(tr '\0' ' ' < "$PROC_DIR/$pid/cmdline")
+        case "$cmdline" in
+            *stake.py*) ;;
+            *) echo "lane $k: pid $pid is not stake.py, refused" >&2; continue ;;
+        esac
+        if kill -s "$sig" -- "$pid" 2>/dev/null; then
+            echo "lane $k: $verb sent (pid $pid)"
+            matched=$((matched + 1))
+        else
+            echo "lane $k: could not signal pid $pid" >&2
+        fi
+    done
+    # Resuming a lane that is not running still means it must start unpaused.
+    local cleared=0 marker
+    if [ "$verb" = resume ]; then
+        for k in $lanes; do
+            marker=$(lane_pause_file "$k")
+            [ -f "$marker" ] || continue
+            rm -f "$marker"
+            [ -f "$(lane_pid_file "$k")" ] || echo "lane $k: not running; it starts unpaused"
+            cleared=$((cleared + 1))
+        done
+    fi
+    if [ "$matched" -eq 0 ] && [ "$cleared" -eq 0 ]; then
+        echo "No running lane matched." >&2
+        exit 1
     fi
 }
 
@@ -1439,6 +1508,9 @@ case "${1:-}" in
     status)       cmd_status ;;
     monitor)      cmd_monitor "${2:-}" ;;
     lanes)        shift; cmd_lanes "$@" ;;
+    pause)        cmd_signal pause USR1 "${2:-all}" ;;
+    resume)       cmd_signal resume USR2 "${2:-all}" ;;
+    reload)       cmd_signal reload HUP "${2:-all}" ;;
     lane)         shift; cmd_lane "$@" ;;
     key)          shift; cmd_key "$@" ;;
     logs)         cmd_logs ;;

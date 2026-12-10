@@ -58,8 +58,8 @@ from shared.core.stats import (
 )
 from shared.core.validation import finite_float
 
-# The lane registry, its writers and the account vault came with casino-shared 0.12.0; an
-# older install lacks them, so say how to fix it instead of a traceback.
+# The lane registry, its writers, the account vault and the session box helpers came with
+# casino-shared 0.12.0 to 0.21.0; an older install lacks them, so say how to fix it instead of a traceback.
 try:
     from shared.core.database import purge_live_bets
     from shared.core.lanes import (
@@ -108,6 +108,21 @@ try:
         take_drain,
     )
     from shared.core.lazy import LazyGlobal
+    from shared.core.session_box import (
+        CLASSIC_PHASE_KEYS,
+        HALF_SAT,
+        PHASE_BASE,
+        PHASE_PRESS,
+        PHASE_RECOVER,
+        config_errors,
+        floor_room,
+        loss_room,
+        next_phase,
+        parse_amount,
+        parse_flag,
+        parse_multiple,
+        parse_strategy_key,
+    )
     from shared.core.vault import (
         KEY_ID_RE,
         Vault,
@@ -119,7 +134,7 @@ try:
         vault_secret,
     )
 except ImportError:
-    print("casino-shared 0.20.0 or newer is needed: run stakectl update", file=sys.stderr)
+    print("casino-shared 0.21.0 or newer is needed: run stakectl update", file=sys.stderr)
     sys.exit(1)
 
 # Loaded on first use: a short read such as --status --json never needs them.
@@ -658,7 +673,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.31.1"
+VERSION      = "1.32.0"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -702,7 +717,17 @@ _LIVE_PER_LANE = (
     "streak_delay_loss", "streak_delay_win", "streak_delay_bets", "streakbet_loss",
     "proxy",
 )
+_SESSION_RULE_KEYS = (
+    "hard_cap", "restart_after_loss", "balance_goal",
+    "hybrid_recover_at", "hybrid_recover_strategy", "hybrid_recover_bet",
+    "hybrid_press_at", "hybrid_press_floor", "hybrid_press_strategy", "hybrid_press_bet",
+)
+# Rule-Based (7) is never a phase strategy.
+PHASE_KEYS = CLASSIC_PHASE_KEYS
+LOSS_CAP_REASON = "Loss cap"
+BALANCE_GOAL_REASON = "Balance goal reached"
 _LANE_RESTART = (
+    *_SESSION_RULE_KEYS,
     "currency", "game", "multiplier_target", "dice_target", "dice_condition",
     "strategy", "strategy_key", "win_mult", "loss_mult", "delay_martin_threshold",
     "profit_increment_scope", "key_ref", "proxy_ref",
@@ -941,7 +966,7 @@ _CONFIG_KEYS = [
     "recurring", "recurring_delay", "streak_reset_losses", "streak_reset_delay",
     "streak_delay_loss", "streak_delay_win", "streak_delay_bets", "streakbet_loss",
     "basebet_pct", "milestone_bets", "milestone_wins", "milestone_losses",
-    "milestone_profit",
+    "milestone_profit", *_SESSION_RULE_KEYS,
     # v1.12.0 -- WolfBet v2.26.0 retention / v2.27.0 async bet writer
     "purge_days", "db_write_mode",
     "events_enabled", "events_url",
@@ -1290,7 +1315,7 @@ _PRESET_KEYS = [
     "recurring", "recurring_delay", "streak_reset_losses", "streak_reset_delay",
     "streak_delay_loss", "streak_delay_win", "streak_delay_bets", "streakbet_loss",
     "basebet_pct", "milestone_bets", "milestone_wins", "milestone_losses",
-    "milestone_profit",
+    "milestone_profit", *_SESSION_RULE_KEYS,
     # v1.12.0 -- WolfBet v2.26.0 / v2.27.0 (proxy stays out: a preset must
     # not swap the network path the CF cookies were solved on)
     "purge_days", "db_write_mode",
@@ -1941,6 +1966,20 @@ class BotState:
         self.paroli_count   = 0
         self.delay_martin_threshold = 3
 
+        # -- session box: pre-bet loss cap, loss restart, balance goal, phases --
+        self.hard_cap                : bool = False
+        self.restart_after_loss      : bool = False
+        self.balance_goal            : float | None = None
+        self.hybrid_recover_at       : float | None = None
+        self.hybrid_recover_strategy : str = "2"
+        self.hybrid_recover_bet      : float = 1.0
+        self.hybrid_press_at         : float | None = None
+        self.hybrid_press_floor      : float = 0.0
+        self.hybrid_press_strategy   : str = "5"
+        self.hybrid_press_bet        : float = 1.0
+        self.hybrid_phase            : str = PHASE_BASE
+        self.hybrid_switches         : int = 0
+
 
 state   = BotState()
 console = LazyGlobal(globals(), "console", lambda: Console())
@@ -2200,6 +2239,7 @@ _TWEAK_PARAMS = {
     "events_enabled", "events_url",
     "currency", "key_ref", "proxy_ref",
     "game", "dice_condition", "strategy_key", "delay_martin_threshold", "custom_rules_text",
+    *_SESSION_RULE_KEYS,
 }
 _TWEAK_OFF_VALUES = (None, "", "off", "none", "0", "disable", "false", "no", "n")
 
@@ -2255,6 +2295,16 @@ _CONFIG_VALUE_RULES = {
     "delay_martin_threshold": {"type": "integer", "min": 1},
     "custom_rules_text":      {"type": "string", "format": "rules", "max_length": RULES_MAX_CHARS,
                                "off_allowed": True},
+    "hard_cap":                {"type": "boolean"},
+    "restart_after_loss":      {"type": "boolean"},
+    "balance_goal":            {"type": "number", "min": 0.0, "off_allowed": True},
+    "hybrid_recover_at":       {"type": "number", "min": 0.0, "off_allowed": True},
+    "hybrid_press_at":         {"type": "number", "min": 0.0, "off_allowed": True},
+    "hybrid_press_floor":      {"type": "number", "min": 0.0, "off_allowed": True},
+    "hybrid_recover_bet":      {"type": "number", "min": 1.0},
+    "hybrid_press_bet":        {"type": "number", "min": 1.0},
+    "hybrid_recover_strategy": {"type": "string", "choices": PHASE_KEYS.allowed},
+    "hybrid_press_strategy":   {"type": "string", "choices": PHASE_KEYS.allowed},
 }
 
 
@@ -2533,6 +2583,28 @@ def _apply_mutation(changes: dict) -> list:
         state.custom_rules_text, state.custom_rules = text, rules
         msgs.append(f"Custom rules: {len(rules)} rule(s)")
 
+    for attr in ("hard_cap", "restart_after_loss"):
+        if attr in changes:
+            setattr(state, attr, parse_flag(attr, changes[attr]))
+            msgs.append(f"{attr}: {'on' if getattr(state, attr) else 'off'}")
+    for attr in ("balance_goal", "hybrid_recover_at", "hybrid_press_at"):
+        if attr in changes:
+            amount = parse_amount(attr, changes[attr])
+            setattr(state, attr, amount)
+            msgs.append(f"{attr}: {amount:.8f}" if amount else f"{attr}: off")
+    if "hybrid_press_floor" in changes:
+        state.hybrid_press_floor = parse_amount("hybrid_press_floor", changes["hybrid_press_floor"]) or 0.0
+        msgs.append(f"hybrid_press_floor: {state.hybrid_press_floor:.8f}")
+    for attr in ("hybrid_recover_bet", "hybrid_press_bet"):
+        if attr in changes:
+            setattr(state, attr, parse_multiple(attr, changes[attr]))
+            msgs.append(f"{attr}: {getattr(state, attr):g}x base_bet")
+    for attr in ("hybrid_recover_strategy", "hybrid_press_strategy"):
+        if attr in changes:
+            setattr(state, attr, parse_strategy_key(attr, changes[attr], PHASE_KEYS))
+            msgs.append(f"{attr}: {STRATEGIES[getattr(state, attr)][0]}")
+
+    msgs.extend(f"⚠ {problem}" for problem in _session_rule_errors())
     return msgs
 
 # ===========================================================
@@ -2932,9 +3004,135 @@ def api_place_bet(amount: float) -> dict | None:
 # ===========================================================
 #  STRATEGY ENGINE
 # ===========================================================
+# ===========================================================
+#  SESSION BOX: pre-bet cap, loss restart, balance goal, phases
+# ===========================================================
+def _hybrid_on() -> bool:
+    """True when a phase threshold is set."""
+    return state.hybrid_recover_at is not None or state.hybrid_press_at is not None
+
+
+def _hard_cap_on() -> bool:
+    """True when a bet is checked against the loss cap before it is placed. Phases always do."""
+    return bool(state.hard_cap) or _hybrid_on()
+
+
+def _active_strategy_key() -> str:
+    """Strategy that sizes the next bet: the current phase's, else the configured one."""
+    if _hybrid_on():
+        if state.hybrid_phase == PHASE_RECOVER:
+            return str(state.hybrid_recover_strategy)
+        if state.hybrid_phase == PHASE_PRESS:
+            return str(state.hybrid_press_strategy)
+    return state.strategy_key
+
+
+def _active_base_bet() -> float:
+    """First bet of the current phase: base_bet times the phase's multiple."""
+    if _hybrid_on():
+        if state.hybrid_phase == PHASE_RECOVER:
+            return state.base_bet * state.hybrid_recover_bet
+        if state.hybrid_phase == PHASE_PRESS:
+            return state.base_bet * state.hybrid_press_bet
+    return state.base_bet
+
+
+def _strategy_label() -> str:
+    """Strategy name for the session row; marks sessions that ran with phases."""
+    return f"Hybrid: {state.strategy}" if _hybrid_on() else state.strategy
+
+
+def _session_rule_errors() -> list:
+    """Reasons the configured session rules cannot work (empty when usable or all off)."""
+    cfg = {key: getattr(state, key) for key in _SESSION_RULE_KEYS}
+    for key in ("base_bet", "loss_mult", "win_mult", "max_profit", "max_loss",
+                "stop_on_balance", "recurring"):
+        cfg[key] = getattr(state, key)
+    return config_errors(cfg, PHASE_KEYS)
+
+
+def _exit_on_session_rule_errors(exit_code: int = 2) -> None:
+    """Refuse to start betting with session rules that cannot work, naming each setting.
+
+    The service start passes exit_code 0. Its unit restarts the bot after a
+    failure code, which would retry every few seconds and then start betting by
+    itself the moment the config is fixed.
+    """
+    problems = _session_rule_errors()
+    if not problems:
+        return
+    console.print("[red]Cannot start: fix these settings first.[/]")
+    for problem in problems:
+        console.print(f"  [yellow]{escape(problem)}[/]")
+    logger.error("START REFUSED: %s", "; ".join(problems))
+    sys.exit(exit_code)
+
+
+def _hybrid_step() -> bool:
+    """Move to the phase the session profit calls for. Returns True on a switch.
+
+    A switch starts the phase's strategy from its first bet.
+    """
+    target = PHASE_BASE
+    if _hybrid_on():
+        target = next_phase(state.hybrid_phase, state.profit, state.hybrid_recover_at,
+                            state.hybrid_press_at, state.hybrid_press_floor)
+    if target == state.hybrid_phase:
+        return False
+    previous, previous_name = state.hybrid_phase, STRATEGIES.get(_active_strategy_key(), ("?",))[0]
+    with state.lock:
+        state.hybrid_phase = target
+        state.hybrid_switches += 1
+        state.current_bet = _active_base_bet()
+        state.dalembert_unit = 0
+        state.paroli_count = 0
+    logger.warning("PHASE session %s: %s (%s) -> %s (%s) at profit %+.8f, next bet %.8f",
+                   state.session_id, previous, previous_name, target,
+                   STRATEGIES.get(_active_strategy_key(), ("?",))[0],
+                   round(state.profit, 8) or 0.0, state.current_bet)
+    return True
+
+
+def _bet_fit_stop(profit: float, balance: float) -> str:
+    """Stop reason when the next bet would pass the loss cap or the balance floor, else ''."""
+    bet = round(state.current_bet, 8)
+    room = loss_room(profit, state.max_loss)
+    if bet > room + HALF_SAT:
+        if state.max_loss is None:
+            return f"{LOSS_CAP_REASON}: hard_cap needs max_loss"
+        return f"{LOSS_CAP_REASON}: next bet {bet:.8f} does not fit (left {room:.8f})"
+    if bet > floor_room(balance, state.stop_on_balance) + HALF_SAT:
+        return (f"Balance floor: next bet {bet:.8f} does not fit above "
+                f"{state.stop_on_balance:.8f}")
+    return ""
+
+
+def _loss_restart_allowed(reason: str) -> bool:
+    """True when a session that ended in the red may start a new one.
+
+    Needs restart_after_loss with recurring, the pre-bet cap, max_loss and a
+    balance floor, a balance still above that floor, and a session that ended
+    at its loss cap. Every other loss stop ends the run.
+    """
+    if not (state.restart_after_loss and state.recurring and _hard_cap_on()):
+        return False
+    if state.max_loss is None or state.stop_on_balance is None:
+        return False
+    if state.current_balance <= state.stop_on_balance:
+        return False
+    return reason.startswith(("Max loss hit", LOSS_CAP_REASON))
+
+
+def _restarts_after(reason: str) -> bool:
+    """Whether a stopped session starts a new one: the recurring rules, or a capped loss."""
+    if should_restart(reason, state.profit, state.recurring, state.streak_reset_losses):
+        return True
+    return state.profit < 0 and _loss_restart_allowed(reason)
+
+
 def compute_next_bet(last_result: str) -> float:
-    key  = state.strategy_key
-    base = state.base_bet
+    key  = _active_strategy_key()
+    base = _active_base_bet()
     cur  = state.current_bet
     lm   = state.loss_mult
     wm   = state.win_mult
@@ -2975,6 +3173,8 @@ def compute_next_bet(last_result: str) -> float:
 def should_stop() -> tuple:
     p = state.profit
     b = state.current_balance
+    if state.balance_goal is not None and b >= state.balance_goal:
+        return True, f"{BALANCE_GOAL_REASON}: {b:.8f}"
     if state.max_profit is not None and p >= state.max_profit:
         return True, f"Profit target reached: {p:+.8f}"
     if state.max_loss is not None and p <= -abs(state.max_loss):
@@ -2993,6 +3193,10 @@ def should_stop() -> tuple:
     over, reason = lane_budget_exceeded(state.current_bet, lane_equity_now())
     if over:
         return True, reason
+    if _hard_cap_on():
+        reason = _bet_fit_stop(p, b)
+        if reason:
+            return True, reason
     return False, ""
 
 def lane_equity_now() -> float | None:
@@ -3271,6 +3475,8 @@ def _reset_session_for_recurring(delay: float) -> bool:
         state.profit_history.append(0.0)
         state.current_bet = state.base_bet          # bumped base kept
         state.dalembert_unit = state.paroli_count = 0
+        state.hybrid_phase = PHASE_BASE
+        state.hybrid_switches = 0
         state._last_profit_milestone = 0.0
         # v1.15.0 -- run scope keeps its milestone across sessions.
         if state.profit_threshold and state.profit_increment_scope != "run":
@@ -3323,10 +3529,11 @@ def _record_bet_outcome(amount_used: float, payout: float, is_win: bool) -> tupl
 def _next_bet_after(bet_state: str) -> float:
     """Next bet from the strategy, the streakbet factor and the casino minimum."""
     raw_next  = compute_next_bet(bet_state)
-    next_bet  = max(state.base_bet, raw_next)
+    floor_bet = _active_base_bet()
+    next_bet  = max(floor_bet, raw_next)
     sb_factor = streakbet_loss_factor(state.current_streak, state.streakbet_loss)
     if sb_factor != 1.0:
-        next_bet = max(state.base_bet, next_bet * sb_factor)
+        next_bet = max(floor_bet, next_bet * sb_factor)
     if 0 < next_bet < MIN_BET:
         next_bet = MIN_BET
     return next_bet
@@ -3375,11 +3582,14 @@ def betting_loop():
             time.sleep(0.4)
             continue
 
+        # The phase step runs first so the stop check sees the new phase's bet.
+        _hybrid_step()
         stop, reason = should_stop()
         if stop:
-            if (not state._insufficient_balance
-                    and should_restart(reason, state.profit, state.recurring,
-                                       state.streak_reset_losses)):
+            logger.warning("SESSION END %s: %s after %d bets, %d phase switches, balance %.8f",
+                           state.session_id, reason, state.total_bets,
+                           state.hybrid_switches, state.current_balance)
+            if not state._insufficient_balance and _restarts_after(reason):
                 logger.info("Cycle end (%s) -- restarting", reason)
                 _db_save_session()
                 if _session_boundary(final=False):
@@ -3513,7 +3723,7 @@ def betting_loop():
         _db_save_bet_dispatch(result, raw_profit, new_balance)
 
         # Rule-Based: apply custom rules after bet
-        if state.strategy_key == "7" and state.custom_rules:
+        if _active_strategy_key() == "7" and state.custom_rules:
             apply_rules(bet_state)
 
         # no cap: the API rejects a bet the balance cannot cover
@@ -3578,7 +3788,7 @@ def _insert_session_row() -> int:
             VALUES (?,?,?,?,?,?,?,?,?)
         """, (
             datetime.now().isoformat(),
-            state.currency, state.game, state.strategy,
+            state.currency, state.game, _strategy_label(),
             state.base_bet, state.multiplier_target, state.start_balance,
             state.lane,
             state.key_ref or VAULT_KEY_ID,
@@ -5723,6 +5933,7 @@ def backtest_loop(source, progress_every: int = 100) -> None:
     for result in source:
         if not state.running:
             break
+        _hybrid_step()
         stop, reason = should_stop()
         if stop:
             state.status = f"[BACKTEST] STOPPED: {reason}"
@@ -5731,7 +5942,7 @@ def backtest_loop(source, progress_every: int = 100) -> None:
             bet_state, _, _ = _record_bet_outcome(result["amount"], result["payout"],
                                                   result["is_win"])
             _check_milestone(bet_state)
-        if state.strategy_key == "7" and state.custom_rules:
+        if _active_strategy_key() == "7" and state.custom_rules:
             apply_rules(bet_state)
         state.current_bet = _next_bet_after(bet_state)
         state.status = (f"[BACKTEST] bet {state.total_bets}: {bet_state}  "
@@ -7405,6 +7616,16 @@ _CONFIG_SHOW_FIELDS = [
     ("events_enabled",        "Send bets, status and lifecycle events to Redis for the dashboard"),
     ("events_url",            "Redis URL for events (set via config-set or STAKE_EVENTS_URL)"),
     ("custom_rules_text",     "Rule-Based custom rules"),
+    ("balance_goal",          "Stop the bot when the balance reaches this"),
+    ("hard_cap",              "Never place a bet that would pass max_loss or the balance floor"),
+    ("restart_after_loss",    "New session after a capped loss (needs recurring, hard_cap, max_loss, stop_on_balance)"),
+    ("hybrid_recover_at",     "Session loss that switches to the recovery strategy"),
+    ("hybrid_recover_strategy", "Strategy the session switches to once its loss reaches the recovery point"),
+    ("hybrid_recover_bet",    "First recovery bet, as a multiple of base_bet"),
+    ("hybrid_press_at",       "Session profit that switches to the press strategy"),
+    ("hybrid_press_floor",    "Profit at which press hands back to the opening strategy"),
+    ("hybrid_press_strategy", "Strategy the session switches to once its profit reaches the press point"),
+    ("hybrid_press_bet",      "First press bet, as a multiple of base_bet"),
 ]
 _SECRET_FIELDS = ("access_token", "lockdown_token", "cookie")
 
@@ -7426,7 +7647,9 @@ def _fmt_config_value(field: str, val) -> str:
         return "[dim]off[/]" if n == 0 else f"{n}:{x}"
     if isinstance(val, float):
         if field in ("base_bet", "max_profit", "max_loss", "stop_on_balance",
-                     "profit_increment", "profit_threshold", "milestone_profit"):
+                     "profit_increment", "profit_threshold", "milestone_profit",
+                     "balance_goal", "hybrid_recover_at", "hybrid_press_at",
+                     "hybrid_press_floor"):
             return f"{val:.8f}"
         return f"{val:.4f}".rstrip("0").rstrip(".") or "0"
     if isinstance(val, str) and len(val) > 60:
@@ -7602,6 +7825,15 @@ _CONFIG_LAYOUT = (
         ("delay_martin_threshold", "Losses before multiplying"),
         ("custom_rules_text", "Custom rules"),
     )),
+    ("Strategy switching", (
+        ("hybrid_recover_at", "Switch to recovery at loss"),
+        ("hybrid_recover_strategy", "Recovery strategy"),
+        ("hybrid_recover_bet", "First recovery bet"),
+        ("hybrid_press_at", "Switch to press at profit"),
+        ("hybrid_press_strategy", "Press strategy"),
+        ("hybrid_press_bet", "First press bet"),
+        ("hybrid_press_floor", "Leave press at profit"),
+    )),
     ("Game", (
         ("game", "Game"),
         ("dice_condition", "Dice direction"),
@@ -7622,10 +7854,13 @@ _CONFIG_LAYOUT = (
         ("max_bets", "Stop after bets"),
         ("max_wins", "Stop after wins"),
         ("stop_on_balance", "Stop at balance floor"),
+        ("balance_goal", "Stop at balance goal"),
+        ("hard_cap", "Never bet past a stop"),
     )),
     ("Restarts", (
         ("recurring", "New session after a stop"),
         ("recurring_delay", "Pause between sessions"),
+        ("restart_after_loss", "New session after a capped loss"),
         ("streak_reset_losses", "Restart after a losing streak"),
         ("streak_reset_delay", "Pause before that restart"),
     )),
@@ -7703,7 +7938,7 @@ def _config_schema_data() -> dict:
                 entry[name] = list(entry[name])
         if entry["key"] == "custom_rules_text":
             entry["rule_options"] = _rule_options()
-        if entry["key"] == "strategy_key":
+        if entry["key"] in ("strategy_key", "hybrid_recover_strategy", "hybrid_press_strategy"):
             entry["choice_labels"] = {k: f"{STRATEGIES[k][0]} ({k})" for k in entry["choices"]}
         if entry["key"] == "game":
             entry["choice_labels"] = {k: GAMES[k]["label"] for k in entry["choices"]}
@@ -9223,6 +9458,7 @@ def main():
     if state.lane > 1:
         time.sleep((state.lane - 1) * 2.0)
 
+    _exit_on_session_rule_errors(exit_code=0 if args.daemon else 2)
     _init_run()           # v1.15.0 -- restore the run-wide increment (scope run)
     state.session_id    = _db_start_session()
     _attach_run(state.session_id)
