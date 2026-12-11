@@ -673,7 +673,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.32.0"
+VERSION      = "1.32.1"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -1865,6 +1865,8 @@ class BotState:
         self.max_backoff     = 30.0
         self.consecutive_errors = 0
         self._insufficient_balance = False
+        self._refused = False
+        self.refused_run = 0
         self._cf_blocked = False
         self._cf_retry_at = 0.0
         self._retry_after = 0
@@ -2892,6 +2894,27 @@ def api_test_connection() -> bool:
     raise Exception(err or "All API domains failed")
 
 CF_RECOVER_COOLDOWN = 300.0
+# A bet Stake answers but refuses (amount too small, game rules) is refused again on every
+# retry; after this many in a row the lane stops and shows why instead of retrying forever.
+REFUSED_STOP = 5
+REFUSAL_STATUSES = (400, 422)
+
+
+def _refusal_text(errors) -> str:
+    """Stake's own words for a refused bet: the `message` of each error, else the raw text."""
+    if isinstance(errors, list):
+        words = [str(e.get("message", "")).strip() for e in errors if isinstance(e, dict)]
+        words = [w.rstrip(".") for w in words if w]
+        if words:
+            return "; ".join(words)[:120]
+    return str(errors)[:120]
+
+
+def _refuse(amount: float, message: str) -> None:
+    """Record a bet Stake refused, naming the amount sent. Caller holds state.lock."""
+    state.last_error = (f"Stake refused the bet ({amount:.8f} {state.currency.upper()}): "
+                        f"{message}")
+    state._refused = True
 
 
 def _cf_recover() -> bool:
@@ -2947,13 +2970,14 @@ def api_place_bet(amount: float) -> dict | None:
         # HTTP-200 error envelope: not a bet (was booked as a 0-amount loss).
         errors = data.get("errors") or data.get("error")
         if errors:
-            logger.error("Bet API error: %s", str(errors)[:300])
+            logger.error("Bet API error (%.8f %s): %s", amount, state.currency,
+                         str(errors)[:300])
             with state.lock:
                 if "insufficient" in str(errors).lower():
                     state.last_error = "Insufficient balance"
                     state._insufficient_balance = True
                 else:
-                    state.last_error = f"API error: {str(errors)[:120]}"
+                    _refuse(amount, _refusal_text(errors))
             return None
         raw = data.get(resp_key, data)
         if not raw:
@@ -2987,6 +3011,10 @@ def api_place_bet(amount: float) -> dict | None:
             with state.lock:
                 state.last_error = "Insufficient balance"
                 state._insufficient_balance = True
+        elif getattr(e, "status", 0) in REFUSAL_STATUSES:
+            logger.error("Bet refused (%.8f %s): %s", amount, state.currency, err)
+            with state.lock:
+                _refuse(amount, err.split(": ", 1)[-1][:120])
         else:
             logger.error("API error: %s", err)
             with state.lock:
@@ -3632,6 +3660,14 @@ def betting_loop():
                 state.status = "STOPPED: Insufficient balance"
                 _db_save_session()
                 break
+            if state._refused:
+                state._refused = False
+                state.refused_run += 1
+                if state.refused_run >= REFUSED_STOP:
+                    state.running = False
+                    state.status = f"STOPPED: {state.last_error}"
+                    _db_save_session()
+                    break
             if state._cf_blocked:
                 state._cf_blocked = False
                 if _cf_recover():
@@ -3654,6 +3690,7 @@ def betting_loop():
 
         with state.lock:
             state.consecutive_errors = 0
+            state.refused_run        = 0
             state.backoff_delay      = 1.0
 
             bet_state, raw_profit, new_balance = _record_bet_outcome(amount_used, payout, is_win)

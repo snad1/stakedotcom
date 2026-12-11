@@ -1,5 +1,15 @@
 # Changelog
 
+## CLI v1.32.1 - a bet Stake keeps refusing stops the lane with the reason (2026-12-11)
+
+A bet Stake answers but refuses, such as "Amount too small", used to be retried with a growing pause, forever. The lane still looked like it was running but placed nothing, and nothing said why.
+
+- After 5 refusals in a row the lane stops. Its status, and the reason on the dashboard lane card, reads like "Stake refused the bet (0.00010001 USDT): Amount too small". The service exits 0, so its unit does not restart it into the same refusal.
+- A refusal is an HTTP 200 `errors` reply or an HTTP 400/422 that is not insufficient balance. Timeouts, 429s, Cloudflare and other blocks are retried as before.
+- A bet that lands resets the count.
+- The log line for a refused bet names the amount and currency that were sent.
+- Nothing changes on the bet path for a bet that lands.
+
 ## CLI v1.32.0 - session box: pre-bet loss cap, phases, loss restart, balance goal (2026-12-10)
 
 WolfBet's session box (WolfBet CLI v2.38.0) now runs on Stake too. Everything is off by default, and with it off a session bets exactly as before. None of this changes the odds. It only chooses how a loss arrives.

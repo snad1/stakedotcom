@@ -1,4 +1,4 @@
-"""Fake Stake casino for tests (E0-S2).
+"""Fake Stake casino for tests.
 
 Speaks the shapes the clients parse (stake.py and tg/engine.py `_limbo_parse`
 / `_dice_parse`, `api_get_balances`, `_cf_reauth` / `_api_test_connection`):
@@ -17,7 +17,8 @@ Read-only GraphQL calls never consume the script.
 
 Script outcomes: win, loss, insufficient_balance, http_429, timeout, cf_403,
 api_error_balance, http_error_balance (rejections that mention "balance" but
-are not insufficient funds: HTTP 200 `errors` / HTTP 400).
+are not insufficient funds: HTTP 200 `errors` / HTTP 400), api_error_small (HTTP 200
+`errors`: Stake refuses the amount as too small).
 cf_403 answers one bet POST with a Cloudflare challenge page; the next bet
 POST (the TG retry after `_cf_reauth`, or the CLI's next loop) takes the next
 outcome. An empty script answers insufficient_balance and sets `exhausted`.
@@ -36,7 +37,7 @@ LIMBO = "/_api/casino/limbo/bet"
 DICE = "/_api/casino/dice/roll"
 GQL = "/_api/graphql"
 OUTCOMES = {"win", "loss", "insufficient_balance", "http_429", "timeout", "cf_403",
-            "api_error_balance", "http_error_balance"}
+            "api_error_balance", "http_error_balance", "api_error_small"}
 CF_PAGE = "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>"
 
 
@@ -108,6 +109,9 @@ class FakeCasino:
         if outcome == "api_error_balance":
             return 200, {"errors": [{"errorType": "currency",
                                      "message": "Balance currency not supported"}]}
+        if outcome == "api_error_small":
+            return 200, {"errors": [{"path": ["/limbo/bet"], "message": "Amount too small. ",
+                                     "errorType": "insignificantBet"}]}
         if outcome == "http_error_balance":
             return 400, {"errors": [{"errorType": "currency",
                                      "message": "Balance currency not supported"}]}
