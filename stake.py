@@ -673,7 +673,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.32.1"
+VERSION      = "1.32.2"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -1178,6 +1178,20 @@ def _remember_config_base(data: dict, merged: dict) -> None:
 def _configured_base():
     return state.base_bet_split if state.base_bet_split is not None else state.base_bet_disk
 
+def _correct_dice_target() -> None:
+    """Re-derive the dice target from the payout and direction after a config load.
+
+    The target is a derived value; a lane whose game and payout were saved one at a time kept
+    the base target and bet a different chance than its payout said. Load time only."""
+    if state.game != "dice" or state.multiplier_target <= 0:
+        return
+    derived = _dice_target_for(state.multiplier_target, state.dice_condition)
+    if abs(state.dice_target - derived) > 0.005:
+        logger.warning("dice target %.2f did not match payout %sx %s (%.2f): corrected",
+                       state.dice_target, state.multiplier_target, state.dice_condition, derived)
+        state.dice_target = derived
+
+
 def load_config(rebuild_http: bool = True, base_only: bool = False) -> bool:
     """Load the saved config into state: Base, then this lane's preset, overrides and bet split.
 
@@ -1196,6 +1210,7 @@ def load_config(rebuild_http: bool = True, base_only: bool = False) -> bool:
         env_events_url = os.environ.get("STAKE_EVENTS_URL")
         if env_events_url and not data.get("events_url"):
             state.events_url = env_events_url
+        _correct_dice_target()
     except Exception:
         return False
     # v1.12.0 fix: the saved proxy only reached the HTTP client by accident

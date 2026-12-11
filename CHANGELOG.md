@@ -1,5 +1,14 @@
 # Changelog
 
+## CLI v1.32.2 - a Dice lane bets the chance its payout says (2026-12-11)
+
+A lane set to Dice and to a payout in two separate saves (the dashboard saves one key at a time) kept the base dice target. With a Limbo base, that target was "above 50.5", so a lane showing payout 1.2346 (80.19% to win) bet x2.0 at 49.5%. The dice target was only worked out from the payout inside the save, against the base settings, never for the lane itself.
+
+- The dice target is worked out again from the payout and direction every time the config loads, for the base and for every lane, as WolfBet already does for its bet value. A stale target is corrected and logged: `dice target 50.50 did not match payout 1.2346x above (19.81): corrected`.
+- Limbo is unchanged: it sends the payout itself.
+- This runs at load only; nothing is added per bet.
+- **Rollback:** revert this commit.
+
 ## CLI v1.32.1 - a bet Stake keeps refusing stops the lane with the reason (2026-12-11)
 
 A bet Stake answers but refuses, such as "Amount too small", used to be retried with a growing pause, forever. The lane still looked like it was running but placed nothing, and nothing said why.
