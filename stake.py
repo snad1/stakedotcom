@@ -673,7 +673,7 @@ DRAIN_PATH   = os.environ.get("STAKE_DRAIN_PATH", os.path.expanduser("~/.stake_a
 PAUSE_PATH   = os.environ.get("STAKE_PAUSE_PATH", os.path.expanduser("~/.stake_autobot.paused"))
 STAKECTL     = os.environ.get("STAKE_STAKECTL", os.path.expanduser("~/.local/bin/stakectl"))
 LOG_DIR      = os.path.expanduser("~/.stake_logs")
-VERSION      = "1.32.2"
+VERSION      = "1.32.3"
 MIN_BET      = 0.0001   # Stake.com minimum bet
 APP_ENV      = os.environ.get("APP_ENV", "production")
 
@@ -3472,7 +3472,23 @@ def _refresh_balance():
         if b["currency"] == state.currency:
             with state.lock:
                 state.current_balance = b["amount"]
+                state.highest_balance = max(state.highest_balance, b["amount"])
+                state.lowest_balance = min(state.lowest_balance, b["amount"])
             return
+
+BALANCE_REFRESH_S = 60.0
+
+def _refresh_balance_every(last: float, now: float) -> float:
+    """Read the real balance again once BALANCE_REFRESH_S has passed since `last`.
+
+    The local total never sees a deposit or withdrawal made while a lane runs; this
+    read does. It runs on the PeriodicSave thread, never on the bet path. Returns
+    the time of the last read.
+    """
+    if now - last < BALANCE_REFRESH_S:
+        return last
+    _refresh_balance()
+    return now
 
 def _reset_session_for_recurring(delay: float) -> bool:
     """Close-out pause, then open a new sessions row (WolfBet v2.16.0 / v2.28.4).
@@ -9585,8 +9601,10 @@ def main():
     t_retention.start()
 
     def periodic_save():
+        balance_read = time.time()
         while state.running or state.paused:
             time.sleep(5)
+            balance_read = _refresh_balance_every(balance_read, time.time())
             _db_save_session()
             _save_state_file()
     t_save = threading.Thread(target=periodic_save, daemon=True, name="PeriodicSave")
