@@ -1,5 +1,14 @@
 # Changelog
 
+## CLI v1.32.3 - the balance follows deposits and withdrawals while a lane runs (2026-12-13)
+
+Stake's bet reply carries no balance, so the CLI adds each bet's profit to the balance it read at start. A deposit or withdrawal made while a lane ran never showed: after 39 hours the lane said 5.93 USDT while the account held 25.95.
+
+- Every 60 s the CLI reads the real balance (GraphQL UserBalances) and takes it as the current balance. The session's highest and lowest balance widen to include it.
+- The read runs on the background save thread, never on the bet path. If it fails, the lane keeps its own running total and keeps betting.
+- A balance floor or goal now judges the real balance, so a deposit can reach the balance goal.
+- **Rollback:** revert this commit.
+
 ## CLI v1.32.2 - a Dice lane bets the chance its payout says (2026-12-11)
 
 A lane set to Dice and to a payout in two separate saves (the dashboard saves one key at a time) kept the base dice target. With a Limbo base, that target was "above 50.5", so a lane showing payout 1.2346 (80.19% to win) bet x2.0 at 49.5%. The dice target was only worked out from the payout inside the save, against the base settings, never for the lane itself.
